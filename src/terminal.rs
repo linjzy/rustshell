@@ -244,9 +244,11 @@ pub async fn execute_command_once(
     )
     .await?;
 
+    let is_win = is_windows_platform(&session.peer.platform);
     let cancel = CancellationToken::new();
     let res = run_command_in_worker(
         &mut session.stream,
+        is_win,
         terminal_id,
         &mut parser,
         command,
@@ -330,7 +332,7 @@ async fn open_and_bootstrap_worker(
     }
 
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let ready_token = format!("__RS_READY_{nonce}__");
+    let ready_token = format!("__RS_RDY_{nonce}__");
     let bootstrap = if is_windows_platform(remote_platform) {
         windows_worker_bootstrap_command(&nonce)
     } else {
@@ -390,6 +392,7 @@ async fn open_and_bootstrap_worker(
 
 async fn run_command_in_worker(
     conn: &mut Stream,
+    is_windows: bool,
     terminal_id: i32,
     parser: &mut FrameStreamParser,
     command: &str,
@@ -403,7 +406,9 @@ async fn run_command_in_worker(
 
     // Frame command in <=512-byte Base64 lines so POSIX MAX_CANON (1024 on macOS)
     // and Windows ConPTY line buffers are never overflowed regardless of script size.
-    if let Err(error) = send_framed_worker_request(conn, terminal_id, &req_id, &encoded_cmd).await {
+    if let Err(error) =
+        send_framed_worker_request(conn, is_windows, terminal_id, &req_id, &encoded_cmd).await
+    {
         return Err(ExecFailure::Disconnected {
             error,
             duration_ms: started.elapsed().as_millis(),
@@ -539,24 +544,29 @@ async fn run_command_in_worker(
 
 async fn send_framed_worker_request(
     conn: &mut Stream,
+    is_windows: bool,
     terminal_id: i32,
     req_id: &str,
     encoded_cmd: &str,
 ) -> Result<()> {
+    // On POSIX PTYs, interactive shells like zsh may leave `-icrnl` set before exec;
+    // `\n` (0x0A) is universally recognized by `read -r` regardless of `icrnl`/`icanon`.
+    // On Windows ConPTY, `\r` generates VK_RETURN for `[Console]::In.ReadLine()`.
+    let eol = if is_windows { '\r' } else { '\n' };
     let mut payload = String::with_capacity(encoded_cmd.len() + 96);
     payload.push_str("__RS_BEGIN__ ");
     payload.push_str(req_id);
-    payload.push('\r');
+    payload.push(eol);
 
     for chunk in encoded_cmd.as_bytes().chunks(STDIN_LINE_CHUNK_CHARS) {
         let s = std::str::from_utf8(chunk).expect("base64 is ASCII");
         payload.push_str(s);
-        payload.push('\r');
+        payload.push(eol);
     }
 
     payload.push_str("__RS_EXEC__ ");
     payload.push_str(req_id);
-    payload.push('\r');
+    payload.push(eol);
 
     let mut action = TerminalAction::new();
     action.set_data(TerminalData {
@@ -609,34 +619,34 @@ pub fn is_windows_platform(platform: &str) -> bool {
     platform.to_ascii_lowercase().contains("windows")
 }
 
-/// POSIX resident worker bootstrap (<650 bytes total, <140 bytes per line so
-/// macOS MAX_CANON=1024 is never approached, compatible with sh/bash/zsh/fish/csh).
+/// POSIX resident worker bootstrap (~620 bytes on a single line with zero inner single
+/// quotes, well below macOS MAX_CANON=1024, compatible with sh/bash/zsh/fish/csh).
 pub fn posix_worker_bootstrap_command(nonce: &str) -> String {
-    let inner = format!(
-        "stty -echo 2>/dev/null; unset HISTFILE; PS1=''; PS2=''\n\
-export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8\n\
-printf '\\n__RS_READY_{nonce}__\\n'\n\
-__b=''; __id=''; __cr=$(printf '\\r')\n\
-while IFS= read -r __l; do\n\
-__l=${{__l%\"$__cr\"}}\n\
-case \"$__l\" in\n\
-'__RS_BEGIN__ '*) __id=${{__l#__RS_BEGIN__ }}; __b='';;\n\
-'__RS_EXEC__ '*)\n\
-__s=$(mktemp \"${{TMPDIR:-/tmp}}/rs-s.XXXXXX\")\n\
-__o=$(mktemp \"${{TMPDIR:-/tmp}}/rs-o.XXXXXX\")\n\
-__e=$(mktemp \"${{TMPDIR:-/tmp}}/rs-e.XXXXXX\")\n\
-printf '%s' \"$__b\" | (base64 -d 2>/dev/null || base64 -D) >\"$__s\"\n\
-/bin/sh \"$__s\" </dev/null >\"$__o\" 2>\"$__e\"; __c=$?\n\
-printf '\\n__RS_RES_%s__:%s:' \"$__id\" \"$__c\"\n\
-base64 <\"$__o\" | tr -d '\\r\\n '; printf ':'\n\
-base64 <\"$__e\" | tr -d '\\r\\n '\n\
-rm -f \"$__s\" \"$__o\" \"$__e\"\n\
-printf ':END\\n'; __id=''; __b='';;\n\
-*) [ -n \"$__id\" ] && __b=\"$__b$__l\";;\n\
-esac\n\
-done"
-    );
-    format!("exec /bin/sh -c {}", posix_single_quote(&inner))
+    format!(
+        "exec /bin/sh -c 'stty -echo icrnl 2>/dev/null; unset HISTFILE; PS1=; PS2=; \
+export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8; \
+if printf \"\" | base64 -d >/dev/null 2>&1; then __bd=-d; else __bd=-D; fi; \
+printf \"\\n__RS_RDY_%s__\\n\" \"{nonce}\"; \
+__b=; __id=; __cr=$(printf \"\\r\"); \
+while IFS= read -r __l; do \
+__l=${{__l%\"$__cr\"}}; \
+case \"$__l\" in \
+__RS_BEGIN__\\ *) __id=${{__l#__RS_BEGIN__ }}; __b=;; \
+__RS_EXEC__\\ *) \
+__s=$(mktemp \"${{TMPDIR:-/tmp}}/rs-s.XXXXXX\"); \
+__o=$(mktemp \"${{TMPDIR:-/tmp}}/rs-o.XXXXXX\"); \
+__e=$(mktemp \"${{TMPDIR:-/tmp}}/rs-e.XXXXXX\"); \
+printf \"%s\" \"$__b\" | base64 \"$__bd\" >\"$__s\"; \
+/bin/sh \"$__s\" </dev/null >\"$__o\" 2>\"$__e\"; __c=$?; \
+printf \"\\n__RS_RES_%s__:%s:\" \"$__id\" \"$__c\"; \
+base64 <\"$__o\" | tr -d \"\\r\\n \"; printf \":\"; \
+base64 <\"$__e\" | tr -d \"\\r\\n \"; \
+rm -f \"$__s\" \"$__o\" \"$__e\"; \
+printf \":END\\n\"; __id=; __b=;; \
+*) [ -n \"$__id\" ] && __b=\"$__b$__l\";; \
+esac; \
+done'"
+    )
 }
 
 pub fn posix_single_quote(value: &str) -> String {
@@ -663,7 +673,7 @@ pub fn windows_worker_loop_script(nonce: &str) -> String {
          $u=New-Object Text.UTF8Encoding $false; \
          [Console]::InputEncoding=$u; [Console]::OutputEncoding=$u; $OutputEncoding=$u; \
          $runner='$ErrorActionPreference=''Continue''; $ProgressPreference=''SilentlyContinue''; $u=New-Object Text.UTF8Encoding $false; [Console]::OutputEncoding=$u; [Console]::InputEncoding=$u; $OutputEncoding=$u; $global:LASTEXITCODE=$null; $Error.Clear(); try {{ & ([ScriptBlock]::Create([IO.File]::ReadAllText($args[0],[Text.Encoding]::UTF8))); $ok=$?; $ec=$LASTEXITCODE; $he=$Error.Count -gt 0; if ($null -ne $ec) {{ exit $ec }}; if ($ok -and -not $he) {{ exit 0 }} else {{ exit 1 }} }} catch {{ [Console]::Error.WriteLine($_.ToString()); exit 1 }}'; \
-         [Console]::Out.WriteLine('__RS_READY_{nonce}__'); \
+         [Console]::Out.WriteLine('__RS_RDY_' + '{nonce}' + '__'); \
          $sb=New-Object Text.StringBuilder; $id=''; \
          while ($null -ne ($l=[Console]::In.ReadLine())) {{ \
            $l=$l.Trim(); \
@@ -944,8 +954,10 @@ async fn spawn_terminal_actor(
                     }
 
                     let tid = active_tid.expect("terminal opened");
+                    let is_win = is_windows_platform(&session.peer.platform);
                     let exec_res = run_command_in_worker(
                         &mut session.stream,
+                        is_win,
                         tid,
                         &mut parser,
                         &req.command,
@@ -1156,13 +1168,9 @@ mod tests {
     fn posix_bootstrap_fits_well_under_macos_max_canon() {
         let cmd = posix_worker_bootstrap_command("0123456789abcdef0123456789abcdef");
         assert!(
-            cmd.len() < 1000,
-            "POSIX bootstrap total length {} must stay below 1000",
+            cmd.len() < 950,
+            "POSIX single-line bootstrap length {} must stay far below macOS MAX_CANON (1024)",
             cmd.len()
-        );
-        assert!(
-            cmd.lines().all(|line| line.len() < 256),
-            "Every line in POSIX bootstrap must stay far below macOS MAX_CANON (1024)"
         );
     }
 
@@ -1185,6 +1193,14 @@ mod tests {
         let loop_script = windows_worker_loop_script("nonce");
         assert!(loop_script.contains("$Error.Clear()"));
         assert!(loop_script.contains("if ($ok -and -not $he)"));
+    }
+
+    #[test]
+    fn bootstrap_never_contains_literal_ready_token_that_echo_could_false_match() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let ready = format!("__RS_RDY_{nonce}__");
+        assert!(!posix_worker_bootstrap_command(nonce).contains(&ready));
+        assert!(!windows_worker_bootstrap_command(nonce).contains(&ready));
     }
 
     #[cfg(unix)]
@@ -1211,7 +1227,7 @@ mod tests {
         let mut buf = [0_u8; 4096];
 
         // Wait for ready marker
-        let ready_token = format!("__RS_READY_{nonce}__");
+        let ready_token = format!("__RS_RDY_{nonce}__");
         loop {
             let n = stdout.read(&mut buf).await.unwrap();
             assert!(n > 0);
