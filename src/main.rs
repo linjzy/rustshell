@@ -21,7 +21,6 @@ mod tunnel;
 use config::{
     default_rustdesk_dir, list_saved_devices_in_dir, parse_rendezvous_endpoint,
     read_rustdesk_server_config, ConnectionConfig, DEFAULT_RENDEZVOUS_PORT,
-    INTERNAL_PRINT_CONFIG_ENV,
 };
 use net::{connect_and_authenticate, respond_to_test_delay, send_msg, ServiceTarget};
 use terminal::execute_command_once;
@@ -180,14 +179,6 @@ impl Drop for ConsoleGuard {
 }
 
 fn main() {
-    if std::env::var_os(INTERNAL_PRINT_CONFIG_ENV).is_some_and(|v| v == "1") {
-        if let Err(err) = config::print_internal_config_from_env() {
-            eprintln!("Error: {err:#}");
-            std::process::exit(1);
-        }
-        return;
-    }
-
     #[cfg(windows)]
     unsafe {
         win_console::SetConsoleCP(65001);
@@ -865,7 +856,8 @@ mod tests {
 
     #[test]
     fn app_and_rustdesk_protocol_versions_are_independent() {
-        assert_eq!(APP_VERSION, "0.6.0");
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_ne!(APP_VERSION, net::RUSTDESK_PROTOCOL_VERSION);
         assert_eq!(net::RUSTDESK_PROTOCOL_VERSION, "1.4.9");
     }
 }

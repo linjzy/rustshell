@@ -76,7 +76,7 @@ CLI flags take precedence over environment variables; server and public key also
 # Option A: Native config + password file / environment
 RUSTSHELL_PASSWORD_FILE=~/.config/rustshell/pass rustshell mcp
 
-# Option B: Existing controller wrapper (`mcp-config` handshake or legacy env fallback)
+# Option B: Controller wrapper (`mcp-config` JSON handshake)
 rustshell mcp --wrapper /absolute/path/to/rustshell.sh
 ```
 

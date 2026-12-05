@@ -10,7 +10,6 @@ use std::{
 use tokio::{process::Command, sync::RwLock};
 
 pub const DEFAULT_RENDEZVOUS_PORT: u16 = 21116;
-pub const INTERNAL_PRINT_CONFIG_ENV: &str = "RUSTSHELL_INTERNAL_PRINT_CONFIG";
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ConnectionConfig {
@@ -213,7 +212,7 @@ impl McpConfigProvider {
             .context("no wrapper configured")?
             .clone();
 
-        let loaded = probe_wrapper_config(&wrapper, self.explicit_rustdesk_dir.as_deref()).await?;
+        let loaded = run_wrapper_mcp_config(&wrapper, self.explicit_rustdesk_dir.as_deref()).await?;
         *self.cached_wrapper_cfg.write().await = Some(loaded.clone());
         Ok(loaded)
     }
@@ -477,37 +476,6 @@ fn apply_env_and_toml_fallbacks(
     Ok(())
 }
 
-async fn probe_wrapper_config(
-    wrapper: &Path,
-    explicit_rustdesk_dir: Option<&Path>,
-) -> Result<ConnectionConfig> {
-    // Strategy 1: fast `wrapper mcp-config` JSON handshake (<5ms, zero network).
-    if let Ok(cfg) = run_wrapper_mcp_config(wrapper, explicit_rustdesk_dir).await {
-        return Ok(cfg);
-    }
-
-    // Strategy 2: backward-compatible env intercept for unmodified v0.5.x wrappers
-    // that set RUSTSHELL_* and `exec "$rustshell_bin" session <PEER_ID>`.
-    let base_dir = explicit_rustdesk_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(default_rustdesk_dir);
-    let peers_dir = base_dir.join("peers");
-    if let Ok(devices) = list_saved_devices_in_dir(&peers_dir) {
-        if let Some(first) = devices.first() {
-            if let Ok(cfg) =
-                run_legacy_wrapper_env_probe(wrapper, &first.id, explicit_rustdesk_dir).await
-            {
-                return Ok(cfg);
-            }
-        }
-    }
-
-    bail!(
-        "wrapper {} did not respond to `mcp-config` and could not be probed via saved peers",
-        wrapper.display()
-    )
-}
-
 async fn run_wrapper_mcp_config(
     wrapper: &Path,
     explicit_rustdesk_dir: Option<&Path>,
@@ -528,63 +496,16 @@ async fn run_wrapper_mcp_config(
         .await
         .context("wrapper mcp-config timed out after 5s")??;
     if !output.status.success() {
-        bail!("wrapper mcp-config exited with {}", output.status);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "wrapper mcp-config exited with {}: {}",
+            output.status,
+            stderr.trim()
+        );
     }
     let parsed: ConnectionConfig = serde_json::from_slice(output.stdout.trim_ascii())
         .context("invalid JSON from wrapper mcp-config")?;
     Ok(parsed)
-}
-
-async fn run_legacy_wrapper_env_probe(
-    wrapper: &Path,
-    sample_device_id: &str,
-    explicit_rustdesk_dir: Option<&Path>,
-) -> Result<ConnectionConfig> {
-    let self_exe = std::env::current_exe().context("cannot locate current rustshell executable")?;
-    let mut cmd = Command::new(wrapper);
-    cmd.args(["session", sample_device_id])
-        .env("RUSTSHELL_BIN", &self_exe)
-        .env(INTERNAL_PRINT_CONFIG_ENV, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(dir) = explicit_rustdesk_dir {
-        cmd.env("RUSTDESK_CONFIG_DIR", dir);
-    }
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("failed to probe legacy wrapper {}", wrapper.display()))?;
-    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
-        .await
-        .context("legacy wrapper probe timed out after 5s")??;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("legacy wrapper probe failed: {}", stderr.trim());
-    }
-    let parsed: ConnectionConfig = serde_json::from_slice(output.stdout.trim_ascii())
-        .context("invalid JSON from legacy wrapper probe")?;
-    Ok(parsed)
-}
-
-pub fn print_internal_config_from_env() -> Result<()> {
-    let server_raw = std::env::var("RUSTSHELL_SERVER").unwrap_or_default();
-    let (server, parsed_port) = parse_rendezvous_endpoint(&server_raw, DEFAULT_RENDEZVOUS_PORT);
-    let port = std::env::var("RUSTSHELL_PORT")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .unwrap_or(parsed_port);
-    let cfg = ConnectionConfig {
-        server,
-        port,
-        key: std::env::var("RUSTSHELL_KEY").unwrap_or_default(),
-        password: std::env::var("RUSTSHELL_PASSWORD").unwrap_or_default(),
-        os_user: std::env::var("RUSTSHELL_OS_USER").unwrap_or_default(),
-        os_pass: std::env::var("RUSTSHELL_OS_PASS").unwrap_or_default(),
-        rustdesk_dir: std::env::var_os("RUSTDESK_CONFIG_DIR").map(PathBuf::from),
-    };
-    println!("{}", serde_json::to_string(&cfg)?);
-    Ok(())
 }
 
 fn toml_value_as_str(value: &toml::Value) -> Option<&str> {

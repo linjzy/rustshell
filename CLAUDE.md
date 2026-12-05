@@ -14,7 +14,7 @@ cargo build --release                       # Release binary
 
 ## Architecture (`v0.6.0` Single-Process Actor Design)
 
-- `src/config.rs` — Native read-only `RustDesk2.toml` and `peers/*.toml` discovery, redacted `ConnectionConfig`, `mcp-config` wrapper handshake (plus automatic legacy env-intercept fallback), and saved-peer enforcement.
+- `src/config.rs` — Native read-only `RustDesk2.toml` and `peers/*.toml` discovery, redacted `ConnectionConfig`, `mcp-config` wrapper handshake, and saved-peer enforcement.
 - `src/net.rs` — Rendezvous handshake, direct-first TCP with full `hbbs` `RequestRelay` fallback, NaCl Curve25519/XSalsa20-Poly1305 E2E encryption, SHA-256 challenge-response login, Windows `OSLogin`, and `Terminal` / `FileTransfer` / `PortForward` targets.
 - `src/terminal.rs` — Multi-`terminal_id` terminal channel, resident no-echo worker loops (POSIX `/bin/sh` + Windows PowerShell `-File` isolation), chunked `<=512`-char Base64 stdin framing, incremental $O(N)$ control-stripping `FrameStreamParser`, and cancel-safe `TerminalSessionPool`.
 - `src/transfer.rs` — Native `FileAction::ReadDir` directory/file inspection, event-driven `push`/`pull` with remote-confirmed progress tracking, `spawn_blocking` single-pass SHA-256 + `FileSnapshot` mutation checks, live MCP progress callbacks, `overwrite` guard, and built-in verified `>4 GiB` tail chunk completion.
