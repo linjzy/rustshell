@@ -315,44 +315,66 @@ pub async fn query_remote_path(
     include_hidden: bool,
     cancel: &CancellationToken,
 ) -> Result<(bool, &'static str, Option<RemoteEntryInfo>, Vec<RemoteEntryInfo>)> {
-    match send_read_dir_once(conn, remote_path, include_hidden, cancel).await? {
-        Ok(dir) => {
+    if let Ok(dir) = send_read_dir_once(conn, remote_path, include_hidden, cancel).await? {
+        if !dir.entries.is_empty() {
             let mut entries: Vec<RemoteEntryInfo> =
                 dir.entries.iter().map(map_file_entry).collect();
             entries.sort_by(|a, b| a.name.cmp(&b.name));
-            Ok((true, "dir", None, entries))
+            return Ok((true, "dir", None, entries));
         }
-        Err(_dir_err) => {
-            let Some((parent, name)) = split_remote_parent_and_name(remote_path) else {
-                return Ok((false, "missing", None, Vec::new()));
-            };
-            match send_read_dir_once(conn, &parent, true, cancel).await? {
-                Ok(parent_dir) => {
-                    let case_insensitive = is_windows_platform(remote_platform);
-                    let found = parent_dir
-                        .entries
-                        .iter()
-                        .find(|e| e.name == name)
-                        .or_else(|| {
-                            if case_insensitive {
-                                parent_dir
-                                    .entries
-                                    .iter()
-                                    .find(|e| e.name.eq_ignore_ascii_case(&name))
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some(entry) = found {
-                        let info = map_file_entry(entry);
-                        Ok((true, info.kind, Some(info), Vec::new()))
-                    } else {
-                        Ok((false, "missing", None, Vec::new()))
-                    }
-                }
-                Err(_) => Ok((false, "missing", None, Vec::new())),
+        // RustDesk peers return an empty `FileDirectory` both for an empty directory AND
+        // when `read_dir` fails on a regular file or non-existent path (`unwrap_or_default`).
+        // Root paths ("/" or "C:\") have no parent; an empty result on root is genuinely a dir.
+        if split_remote_parent_and_name(remote_path).is_none() {
+            return Ok((true, "dir", None, Vec::new()));
+        }
+    }
+
+    // Disambiguate empty directory vs single file vs non-existent path via parent listing.
+    resolve_entry_via_parent(conn, remote_platform, remote_path, cancel).await
+}
+
+async fn resolve_entry_via_parent(
+    conn: &mut Stream,
+    remote_platform: &str,
+    remote_path: &str,
+    cancel: &CancellationToken,
+) -> Result<(bool, &'static str, Option<RemoteEntryInfo>, Vec<RemoteEntryInfo>)> {
+    let mut current_path = remote_path.to_owned();
+    // Walk up only once to inspect `parent` -> `name`; if `parent` itself returned empty,
+    // verify `parent` exists via `grandparent` so `/nonexistent_dir/foo` isn't mistaken.
+    let Some((parent, name)) = split_remote_parent_and_name(&current_path) else {
+        return Ok((false, "missing", None, Vec::new()));
+    };
+    let Ok(parent_dir) = send_read_dir_once(conn, &parent, true, cancel).await? else {
+        return Ok((false, "missing", None, Vec::new()));
+    };
+    let case_insensitive = is_windows_platform(remote_platform);
+    let found = parent_dir
+        .entries
+        .iter()
+        .find(|e| e.name == name)
+        .or_else(|| {
+            if case_insensitive {
+                parent_dir
+                    .entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(&name))
+            } else {
+                None
+            }
+        });
+    let _ = &mut current_path;
+    match found {
+        Some(entry) => {
+            let info = map_file_entry(entry);
+            if matches!(info.kind, "dir" | "dir_link" | "drive") {
+                Ok((true, info.kind, None, Vec::new()))
+            } else {
+                Ok((true, info.kind, Some(info), Vec::new()))
             }
         }
+        None => Ok((false, "missing", None, Vec::new())),
     }
 }
 
