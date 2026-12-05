@@ -532,11 +532,13 @@ impl RustDeskMcp {
             Some(snapshot) => CallToolResult::structured(json!({
                 "ok": true,
                 "stage": "tunnel_closed",
+                "closed_count": 1,
                 "closed": snapshot
             })),
             None => CallToolResult::structured(json!({
                 "ok": true,
                 "stage": "already_closed",
+                "closed_count": 0,
                 "tunnel_id": tunnel_id
             })),
         }
@@ -545,7 +547,7 @@ impl RustDeskMcp {
 
 #[tool_handler(
     name = "rustdesk",
-    version = "0.6.3",
+    version = "0.6.4",
     instructions = "Call rustdesk_list_devices once when a task first resolves a RustDesk target, then reuse that exact device_id and its in-process authenticated sessions for subsequent operations on the same target without relisting. Refresh only when the target changes, the user requests it, matching is ambiguous, a new unrelated task starts, or device/session validation fails. Device listing reads live local peer TOML files natively and does not connect. Use rustdesk_list_path to inspect remote directories or file metadata over the file channel without opening a terminal. Commands reuse one resident terminal worker per device; uploads, downloads, and path queries reuse a separate file-transfer session; TCP tunnels use rustdesk_open_tunnel/list_tunnels/close_tunnel and should be closed when finished. Idle terminal/file sessions retire after 300 seconds; repeated startup failures cool down for 10 seconds. Timed-out or cancelled commands close only the active terminal_id while preserving the underlying session and are never replayed. File transfers emit live MCP progress notifications, reconnect up to 32 times after confirmed disconnects with data progress, and automatically complete >4 GiB tails via verified chunks if the 32-bit resume offset stalls. Never replay an interrupted terminal command, request or log credentials, or silently switch to SSH."
 )]
 impl ServerHandler for RustDeskMcp {}
@@ -690,5 +692,12 @@ mod tests {
                 .and_then(|a| a.destructive_hint),
             Some(true)
         );
+    }
+
+    #[test]
+    fn mcp_server_version_matches_package_version() {
+        let provider = McpConfigProvider::new(None, None, None).unwrap();
+        let server = RustDeskMcp::new(provider);
+        assert_eq!(server.get_info().server_info.version, env!("CARGO_PKG_VERSION"));
     }
 }

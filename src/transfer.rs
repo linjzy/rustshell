@@ -37,6 +37,7 @@ pub const SESSION_START_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
 pub const MAX_FILE_RESUME_RECONNECTS: usize = 32;
 pub const MAX_SAME_HIGH_WATER_RECONNECTS: usize = 2;
 const READ_DIR_TIMEOUT: Duration = Duration::from_secs(30);
+const GREETING_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_FALLBACK_SIZE: u64 = 256 * 1024 * 1024; // 256 MiB per verified tail chunk
 
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
@@ -257,15 +258,83 @@ pub fn split_remote_parent_and_name(path: &str) -> Option<(String, String)> {
     Some((parent, name.to_owned()))
 }
 
+/// Upon `FileTransfer` login, RustDesk peers automatically execute `read_dir("", false)`
+/// and emit an unsolicited `FileResponse::Dir` (with `id == 0`, pointing to the peer's home
+/// directory) or `FileResponse::Error` (`id == 0`). Drain that single greeting frame so
+/// subsequent `ReadDir` calls never read the login home-directory listing by mistake.
+pub async fn drain_file_transfer_greeting(conn: &mut Stream) -> Result<()> {
+    let deadline = time::Instant::now() + GREETING_DRAIN_TIMEOUT;
+    loop {
+        let incoming = match time::timeout_at(deadline, conn.next()).await {
+            Ok(incoming) => incoming,
+            Err(_) => return Ok(()),
+        };
+        let bytes = match incoming {
+            Some(Ok(b)) => b,
+            Some(Err(e)) => bail!("[file_greeting] stream error: {e}"),
+            None => bail!("[file_greeting] connection closed by peer"),
+        };
+        let message = Message::parse_from_bytes(&bytes).context("[file_greeting] invalid protobuf")?;
+        match message.union {
+            Some(message::Union::FileResponse(resp)) => match resp.union {
+                Some(file_response::Union::Dir(dir)) if dir.id == 0 => return Ok(()),
+                Some(file_response::Union::Error(err)) if err.id == 0 => return Ok(()),
+                _ => {}
+            },
+            Some(message::Union::TestDelay(delay)) => {
+                respond_to_test_delay(conn, delay).await?;
+            }
+            Some(message::Union::LoginResponse(lr)) => {
+                peer_from_login_response(lr)?;
+            }
+            Some(message::Union::MessageBox(mb)) if mb.msgtype == "error" => {
+                bail!("Remote file session rejected connection: {}", mb.text);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn normalize_remote_query_path(path: &str, is_windows: bool) -> String {
+    let trimmed = path.trim();
+    if is_windows && trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return format!("{trimmed}\\");
+    }
+    trimmed.to_owned()
+}
+
+fn dir_path_matches_request(returned_path: &str, requested_path: &str, is_windows: bool) -> bool {
+    if requested_path.is_empty() {
+        return true;
+    }
+    let norm = |p: &str| -> String {
+        let unified = p.trim().replace('\\', "/");
+        if unified == "/" {
+            "/".to_owned()
+        } else {
+            unified.trim_end_matches('/').to_owned()
+        }
+    };
+    let a = norm(returned_path);
+    let b = norm(requested_path);
+    if is_windows {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
 async fn send_read_dir_once(
     conn: &mut Stream,
+    is_windows: bool,
     path: &str,
     include_hidden: bool,
     cancel: &CancellationToken,
 ) -> Result<std::result::Result<FileDirectory, String>> {
+    let effective_path = normalize_remote_query_path(path, is_windows);
     let mut action = FileAction::new();
     action.set_read_dir(ReadDir {
-        path: path.to_owned(),
+        path: effective_path.clone(),
         include_hidden,
         ..Default::default()
     });
@@ -288,8 +357,19 @@ async fn send_read_dir_once(
                 let message = Message::parse_from_bytes(&bytes).context("[read_dir] invalid protobuf")?;
                 match message.union {
                     Some(message::Union::FileResponse(resp)) => match resp.union {
-                        Some(file_response::Union::Dir(dir)) => return Ok(Ok(dir)),
-                        Some(file_response::Union::Error(err)) => return Ok(Err(err.error)),
+                        Some(file_response::Union::Dir(dir)) if dir.id == 0 => {
+                            if dir_path_matches_request(&dir.path, &effective_path, is_windows) {
+                                return Ok(Ok(dir));
+                            }
+                            log::debug!(
+                                "Ignoring unsolicited FileDirectory '{}' while waiting for '{}'",
+                                dir.path,
+                                effective_path
+                            );
+                        }
+                        Some(file_response::Union::Error(err)) if err.id == 0 => {
+                            return Ok(Err(err.error));
+                        }
                         _ => {}
                     },
                     Some(message::Union::TestDelay(delay)) => {
@@ -315,47 +395,36 @@ pub async fn query_remote_path(
     include_hidden: bool,
     cancel: &CancellationToken,
 ) -> Result<(bool, &'static str, Option<RemoteEntryInfo>, Vec<RemoteEntryInfo>)> {
-    if let Ok(dir) = send_read_dir_once(conn, remote_path, include_hidden, cancel).await? {
-        if !dir.entries.is_empty() {
+    let is_win = is_windows_platform(remote_platform);
+    match send_read_dir_once(conn, is_win, remote_path, include_hidden, cancel).await? {
+        Ok(dir) => {
             let mut entries: Vec<RemoteEntryInfo> =
                 dir.entries.iter().map(map_file_entry).collect();
             entries.sort_by(|a, b| a.name.cmp(&b.name));
-            return Ok((true, "dir", None, entries));
+            Ok((true, "dir", None, entries))
         }
-        // RustDesk peers return an empty `FileDirectory` both for an empty directory AND
-        // when `read_dir` fails on a regular file or non-existent path (`unwrap_or_default`).
-        // Root paths ("/" or "C:\") have no parent; an empty result on root is genuinely a dir.
-        if split_remote_parent_and_name(remote_path).is_none() {
-            return Ok((true, "dir", None, Vec::new()));
-        }
+        Err(_dir_err) => resolve_entry_via_parent(conn, is_win, remote_path, cancel).await,
     }
-
-    // Disambiguate empty directory vs single file vs non-existent path via parent listing.
-    resolve_entry_via_parent(conn, remote_platform, remote_path, cancel).await
 }
 
 async fn resolve_entry_via_parent(
     conn: &mut Stream,
-    remote_platform: &str,
+    is_windows: bool,
     remote_path: &str,
     cancel: &CancellationToken,
 ) -> Result<(bool, &'static str, Option<RemoteEntryInfo>, Vec<RemoteEntryInfo>)> {
-    let mut current_path = remote_path.to_owned();
-    // Walk up only once to inspect `parent` -> `name`; if `parent` itself returned empty,
-    // verify `parent` exists via `grandparent` so `/nonexistent_dir/foo` isn't mistaken.
-    let Some((parent, name)) = split_remote_parent_and_name(&current_path) else {
+    let Some((parent, name)) = split_remote_parent_and_name(remote_path) else {
         return Ok((false, "missing", None, Vec::new()));
     };
-    let Ok(parent_dir) = send_read_dir_once(conn, &parent, true, cancel).await? else {
+    let Ok(parent_dir) = send_read_dir_once(conn, is_windows, &parent, true, cancel).await? else {
         return Ok((false, "missing", None, Vec::new()));
     };
-    let case_insensitive = is_windows_platform(remote_platform);
     let found = parent_dir
         .entries
         .iter()
         .find(|e| e.name == name)
         .or_else(|| {
-            if case_insensitive {
+            if is_windows {
                 parent_dir
                     .entries
                     .iter()
@@ -364,7 +433,6 @@ async fn resolve_entry_via_parent(
                 None
             }
         });
-    let _ = &mut current_path;
     match found {
         Some(entry) => {
             let info = map_file_entry(entry);
@@ -1328,6 +1396,7 @@ async fn spawn_file_actor(
 ) -> Result<mpsc::Sender<FileActorCommand>> {
     let mut session =
         connect_and_authenticate(&device_id, &cfg, ServiceTarget::FileTransfer).await?;
+    drain_file_transfer_greeting(&mut session.stream).await?;
     let (tx, mut rx) = mpsc::channel::<FileActorCommand>(8);
 
     tokio::spawn(async move {

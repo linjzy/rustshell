@@ -1,12 +1,9 @@
 use crate::{
     config::{ConnectionConfig, McpConfigProvider},
-    net::{connect_and_authenticate, AuthenticatedSession, ServiceTarget},
+    net::{connect_and_authenticate, ServiceTarget},
 };
 use anyhow::{bail, Context, Result};
-use hbb_common::{
-    futures::{SinkExt, StreamExt},
-    log, Stream,
-};
+use hbb_common::{log, Stream};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -21,14 +18,10 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, RwLock},
 };
-use tokio_util::{
-    codec::{BytesCodec, Framed},
-    sync::CancellationToken,
-};
+use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_TUNNEL_IDLE_TIMEOUT_SECONDS: u64 = 1800;
 pub const MAX_TUNNEL_IDLE_TIMEOUT_SECONDS: u64 = 86_400;
-const PREFLIGHT_STREAM_TTL: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TunnelSnapshot {
@@ -177,6 +170,9 @@ impl TunnelManager {
         let tunnel_id = format!("tun_{seq}");
         let hostname = preflight.peer.hostname.clone();
         let platform = preflight.peer.platform.clone();
+        // Close the preflight probe immediately so every accepted local TCP client gets a
+        // fresh, non-stale remote TCP connection regardless of LLM turn think time.
+        drop(preflight);
         let idle_timeout = Duration::from_secs(idle_timeout_seconds);
         let metrics = Arc::new(TunnelMetrics::new());
         let cancel = CancellationToken::new();
@@ -210,7 +206,6 @@ impl TunnelManager {
                 cfg,
                 remote_host,
                 remote_port,
-                Some((Instant::now(), preflight)),
                 idle_timeout,
                 metrics,
                 cancel,
@@ -320,6 +315,7 @@ pub async fn run_cli_tunnel(
         "RustShell tunnel listening on {} -> {}:{} on {} ({})",
         bound, remote_host, remote_port, preflight.peer.hostname, device_id
     );
+    drop(preflight);
 
     let metrics = Arc::new(TunnelMetrics::new());
     let cancel = CancellationToken::new();
@@ -336,7 +332,6 @@ pub async fn run_cli_tunnel(
         cfg,
         remote_host,
         remote_port,
-        Some((Instant::now(), preflight)),
         Duration::from_secs(MAX_TUNNEL_IDLE_TIMEOUT_SECONDS),
         metrics,
         cancel,
@@ -352,19 +347,12 @@ async fn run_tunnel_accept_loop(
     cfg: ConnectionConfig,
     remote_host: String,
     remote_port: u16,
-    mut preflight: Option<(Instant, AuthenticatedSession)>,
     idle_timeout: Duration,
     metrics: Arc<TunnelMetrics>,
     cancel: CancellationToken,
 ) {
     let mut idle_check = tokio::time::interval(Duration::from_secs(5));
     loop {
-        if let Some((created, _)) = &preflight {
-            if created.elapsed() > PREFLIGHT_STREAM_TTL {
-                preflight = None;
-            }
-        }
-
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -392,10 +380,6 @@ async fn run_tunnel_accept_loop(
                 metrics.active_connections.fetch_add(1, Ordering::Relaxed);
                 metrics.total_connections.fetch_add(1, Ordering::Relaxed);
 
-                let reusable_preflight = preflight
-                    .take()
-                    .and_then(|(created, s)| (created.elapsed() <= PREFLIGHT_STREAM_TTL).then_some(s));
-
                 let dev = device_id.clone();
                 let cfg_clone = cfg.clone();
                 let rhost = remote_host.clone();
@@ -405,7 +389,6 @@ async fn run_tunnel_accept_loop(
                 tokio::spawn(async move {
                     let res = handle_single_forwarded_socket(
                         tcp_stream,
-                        reusable_preflight,
                         &dev,
                         &cfg_clone,
                         &rhost,
@@ -426,10 +409,8 @@ async fn run_tunnel_accept_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_single_forwarded_socket(
     tcp_stream: TcpStream,
-    reusable_preflight: Option<AuthenticatedSession>,
     device_id: &str,
     cfg: &ConnectionConfig,
     remote_host: &str,
@@ -437,24 +418,21 @@ async fn handle_single_forwarded_socket(
     metrics: &TunnelMetrics,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let mut session = match reusable_preflight {
-        Some(session) => session,
-        None => {
-            connect_and_authenticate(
-                device_id,
-                cfg,
-                ServiceTarget::PortForward {
-                    host: remote_host.to_owned(),
-                    port: i32::from(remote_port),
-                },
-            )
-            .await?
-        }
-    };
+    let mut session = connect_and_authenticate(
+        device_id,
+        cfg,
+        ServiceTarget::PortForward {
+            host: remote_host.to_owned(),
+            port: i32::from(remote_port),
+        },
+    )
+    .await?;
 
     session.stream.set_raw();
     pump_raw_forward(tcp_stream, session.stream, metrics, cancel).await
 }
+
+const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn pump_raw_forward(
     local_tcp: TcpStream,
@@ -462,29 +440,55 @@ async fn pump_raw_forward(
     metrics: &TunnelMetrics,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let mut local_framed = Framed::new(local_tcp, BytesCodec::new());
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut local_read, mut local_write) = local_tcp.into_split();
+    let mut read_buf = vec![0_u8; 64 * 1024];
+    let mut local_eof = false;
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+
     loop {
+        let wait_drain = async {
+            match drain_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            local_in = local_framed.next() => {
-                match local_in {
-                    Some(Ok(bytes)) if !bytes.is_empty() => {
-                        let len = bytes.len() as u64;
-                        remote_stream.send_bytes(bytes.freeze()).await?;
-                        metrics.tx_bytes.fetch_add(len, Ordering::Relaxed);
+            _ = wait_drain => break,
+            read_res = local_read.read(&mut read_buf), if !local_eof => {
+                match read_res {
+                    Ok(0) => {
+                        local_eof = true;
+                        drain_deadline = Some(tokio::time::Instant::now() + HALF_CLOSE_DRAIN_TIMEOUT);
                     }
-                    _ => break,
+                    Ok(n) => {
+                        let chunk = hbb_common::bytes::Bytes::copy_from_slice(&read_buf[..n]);
+                        remote_stream.send_bytes(chunk).await?;
+                        metrics.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Err(_) => break,
                 }
             }
             remote_in = remote_stream.next() => {
                 match remote_in {
                     Some(Ok(bytes)) if !bytes.is_empty() => {
                         let len = bytes.len() as u64;
-                        local_framed.send(bytes.freeze()).await?;
+                        if local_write.write_all(&bytes).await.is_err() {
+                            break;
+                        }
                         metrics.rx_bytes.fetch_add(len, Ordering::Relaxed);
+                        if local_eof {
+                            drain_deadline = Some(tokio::time::Instant::now() + HALF_CLOSE_DRAIN_TIMEOUT);
+                        }
                     }
-                    _ => break,
+                    _ => {
+                        let _ = local_write.shutdown().await;
+                        break;
+                    }
                 }
             }
         }
@@ -564,5 +568,57 @@ mod tests {
 
         assert_eq!(metrics.tx_bytes.load(Ordering::Relaxed), 4);
         assert_eq!(metrics.rx_bytes.load(Ordering::Relaxed), 9);
+    }
+
+    #[tokio::test]
+    async fn raw_forward_delivers_delayed_remote_reply_after_local_half_close() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let echo_server = tokio::spawn(async move {
+            let (server_raw, _) = listener_b.accept().await.unwrap();
+            let mut framed_peer = Stream::Tcp(FramedStream::from(server_raw, addr_b));
+            framed_peer.set_raw();
+            if let Some(Ok(data)) = framed_peer.next().await {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let mut reply = b"delayed:".to_vec();
+                reply.extend_from_slice(&data);
+                framed_peer.send_bytes(reply.into()).await.unwrap();
+            }
+        });
+
+        let (local_client, accepted_res) =
+            tokio::join!(TcpStream::connect(addr_a), listener_a.accept());
+        let mut local_client = local_client.unwrap();
+        let (accepted_local, _) = accepted_res.unwrap();
+
+        let remote_conn = TcpStream::connect(addr_b).await.unwrap();
+        let mut remote_stream = Stream::Tcp(FramedStream::from(remote_conn, addr_b));
+        remote_stream.set_raw();
+
+        let metrics = Arc::new(TunnelMetrics::new());
+        let cancel = CancellationToken::new();
+        let metrics_bg = Arc::clone(&metrics);
+        let cancel_bg = cancel.clone();
+        let pump_task = tokio::spawn(async move {
+            pump_raw_forward(accepted_local, remote_stream, &metrics_bg, &cancel_bg)
+                .await
+                .unwrap();
+        });
+
+        local_client.write_all(b"half_close_req").await.unwrap();
+        local_client.shutdown().await.unwrap();
+
+        let mut received = Vec::new();
+        local_client.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"delayed:half_close_req");
+
+        let _ = pump_task.await;
+        let _ = echo_server.await;
+        assert_eq!(metrics.tx_bytes.load(Ordering::Relaxed), 14);
+        assert_eq!(metrics.rx_bytes.load(Ordering::Relaxed), 22);
     }
 }

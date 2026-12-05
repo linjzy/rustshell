@@ -24,7 +24,9 @@ use config::{
 };
 use net::{connect_and_authenticate, respond_to_test_delay, send_msg, ServiceTarget};
 use terminal::execute_command_once;
-use transfer::{pull_file_on_stream, push_file_on_stream, query_remote_path};
+use transfer::{
+    drain_file_transfer_greeting, pull_file_on_stream, push_file_on_stream, query_remote_path,
+};
 
 const APP_NAME: &str = "RustShell";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -478,6 +480,7 @@ async fn run_cli(
         }) => {
             let mut session =
                 connect_and_authenticate(&device_id, &cfg, ServiceTarget::FileTransfer).await?;
+            drain_file_transfer_greeting(&mut session.stream).await?;
             let cancel = CancellationToken::new();
             let (exists, kind, entry, entries) = query_remote_path(
                 &mut session.stream,

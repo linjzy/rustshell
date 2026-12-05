@@ -30,7 +30,7 @@ pub const MAX_EXEC_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const SESSION_START_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
 const WORKER_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(20);
-const STDIN_LINE_CHUNK_CHARS: usize = 512;
+const STDIN_LINE_CHUNK_CHARS: usize = 192;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ExecOutcome {
@@ -332,21 +332,71 @@ async fn open_and_bootstrap_worker(
     }
 
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let ready_token = format!("__RS_RDY_{nonce}__");
-    let bootstrap = if is_windows_platform(remote_platform) {
-        windows_worker_bootstrap_command(&nonce)
-    } else {
-        posix_worker_bootstrap_command(&nonce)
-    };
-    send_terminal_line(conn, terminal_id, bootstrap.as_bytes()).await?;
-
+    let is_win = is_windows_platform(remote_platform);
     let ready_deadline = time::Instant::now() + WORKER_BOOTSTRAP_TIMEOUT;
+
+    if is_win {
+        let stage1_token = format!("__RS_S1_{nonce}__");
+        let stage1_cmd = windows_worker_bootstrap_command(&nonce);
+        send_terminal_line(conn, terminal_id, stage1_cmd.as_bytes()).await?;
+        wait_for_terminal_token(
+            conn,
+            terminal_id,
+            parser,
+            &stage1_token,
+            ready_deadline,
+            "exec_wait_stage1_ready",
+        )
+        .await?;
+
+        let worker_b64 = base64::engine::general_purpose::STANDARD
+            .encode(windows_worker_loop_script(&nonce).as_bytes());
+        let mut stage2_payload = String::with_capacity(worker_b64.len() + 64);
+        for chunk in worker_b64.as_bytes().chunks(STDIN_LINE_CHUNK_CHARS) {
+            let line = std::str::from_utf8(chunk).expect("base64 is ASCII");
+            stage2_payload.push_str(line);
+            stage2_payload.push('\r');
+        }
+        stage2_payload.push_str("__RS_S1_END__\r");
+        send_chunked_terminal_bytes(
+            conn,
+            true,
+            terminal_id,
+            stage2_payload.as_bytes(),
+            "exec_send_stage2_worker",
+        )
+        .await?;
+    } else {
+        let bootstrap = posix_worker_bootstrap_command(&nonce);
+        send_terminal_line(conn, terminal_id, bootstrap.as_bytes()).await?;
+    }
+
+    let ready_token = format!("__RS_RDY_{nonce}__");
+    wait_for_terminal_token(
+        conn,
+        terminal_id,
+        parser,
+        &ready_token,
+        ready_deadline,
+        "exec_wait_worker_ready",
+    )
+    .await
+}
+
+async fn wait_for_terminal_token(
+    conn: &mut Stream,
+    terminal_id: i32,
+    parser: &mut FrameStreamParser,
+    token: &str,
+    deadline: time::Instant,
+    step: &str,
+) -> Result<()> {
     loop {
-        let bytes = time::timeout_at(ready_deadline, recv_raw(conn, "exec_wait_worker_ready"))
+        let bytes = time::timeout_at(deadline, recv_raw(conn, step))
             .await
-            .context("[exec_wait_worker_ready] worker shell did not become ready in 20s")??;
-        let message = Message::parse_from_bytes(&bytes)
-            .context("[exec_wait_worker_ready] invalid message")?;
+            .with_context(|| format!("[{step}] worker shell did not become ready in 20s"))??;
+        let message =
+            Message::parse_from_bytes(&bytes).with_context(|| format!("[{step}] invalid message"))?;
         match message.union {
             Some(message::Union::TerminalResponse(response)) => {
                 use terminal_response::Union;
@@ -356,11 +406,9 @@ async fn open_and_bootstrap_worker(
                         parser
                             .push_bytes(&raw, MAX_EXEC_CAPTURE_BYTES)
                             .map_err(|limit| {
-                                anyhow::anyhow!(
-                                    "Worker bootstrap output exceeded {limit} bytes"
-                                )
+                                anyhow::anyhow!("Worker bootstrap output exceeded {limit} bytes")
                             })?;
-                        if parser.take_ready_marker(&ready_token) {
+                        if parser.take_ready_marker(token) {
                             return Ok(());
                         }
                     }
@@ -551,9 +599,10 @@ async fn send_framed_worker_request(
 ) -> Result<()> {
     // On POSIX PTYs, interactive shells like zsh may leave `-icrnl` set before exec;
     // `\n` (0x0A) is universally recognized by `read -r` regardless of `icrnl`/`icanon`.
-    // On Windows ConPTY, `\r` generates VK_RETURN for `[Console]::In.ReadLine()`.
+    // On Windows ConPTY (`ENABLE_LINE_INPUT`), `\r` synthesizes VK_RETURN -> `\r\n`, and
+    // `STDIN_LINE_CHUNK_CHARS = 192` stays safely under .NET Framework's 254-char Console.In buffer.
     let eol = if is_windows { '\r' } else { '\n' };
-    let mut payload = String::with_capacity(encoded_cmd.len() + 96);
+    let mut payload = String::with_capacity(encoded_cmd.len() + 128);
     payload.push_str("__RS_BEGIN__ ");
     payload.push_str(req_id);
     payload.push(eol);
@@ -568,16 +617,43 @@ async fn send_framed_worker_request(
     payload.push_str(req_id);
     payload.push(eol);
 
-    let mut action = TerminalAction::new();
-    action.set_data(TerminalData {
+    send_chunked_terminal_bytes(
+        conn,
+        is_windows,
         terminal_id,
-        data: payload.into_bytes().into(),
-        compressed: false,
-        ..Default::default()
-    });
-    let mut msg = Message::new();
-    msg.set_terminal_action(action);
-    send_msg(conn, &msg, "exec_send_worker_request").await
+        payload.as_bytes(),
+        "exec_send_worker_request",
+    )
+    .await
+}
+
+async fn send_chunked_terminal_bytes(
+    conn: &mut Stream,
+    is_windows: bool,
+    terminal_id: i32,
+    bytes: &[u8],
+    step: &str,
+) -> Result<()> {
+    // Windows ConPTY maintains a fixed ~4096-record INPUT_RECORD queue; pacing large writes
+    // in <=1024-byte chunks prevents ConPTY from dropping input characters on large scripts.
+    let chunk_limit = if is_windows { 1024 } else { 16 * 1024 };
+    let mut iter = bytes.chunks(chunk_limit).peekable();
+    while let Some(chunk) = iter.next() {
+        let mut action = TerminalAction::new();
+        action.set_data(TerminalData {
+            terminal_id,
+            data: chunk.to_vec().into(),
+            compressed: false,
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_terminal_action(action);
+        send_msg(conn, &msg, step).await?;
+        if is_windows && iter.peek().is_some() {
+            time::sleep(Duration::from_millis(3)).await;
+        }
+    }
+    Ok(())
 }
 
 async fn send_terminal_line(conn: &mut Stream, terminal_id: i32, line: &[u8]) -> Result<()> {
@@ -653,53 +729,128 @@ pub fn posix_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-/// Windows resident worker bootstrap (~4.2 KB encoded, safe under cmd.exe 8191
-/// and CreateProcess 32767 limits). Spawned ONCE per terminal_id; each command
-/// then streams raw UTF-8 Base64 via stdin and runs in a single isolated `-File`
-/// child PowerShell preserving exact `$?` / `$LASTEXITCODE` / `$Error` status.
+/// Compact Stage-1 Windows PowerShell loader (~1.0 KB total line length, well below
+/// Windows ConPTY's 4096-record input queue and cmd.exe's 8191-byte limit). Streams
+/// the Stage-2 resident worker over UTF-8 Base64 stdin lines after confirming S1 ready.
 pub fn windows_worker_bootstrap_command(nonce: &str) -> String {
-    let worker = windows_worker_loop_script(nonce);
+    let stage1 = format!(
+        "$u=New-Object Text.UTF8Encoding $false;\
+         [Console]::InputEncoding=$u;[Console]::OutputEncoding=$u;\
+         [Console]::Out.WriteLine('__RS_S1_'+'{nonce}'+'__');[Console]::Out.Flush();\
+         $s=New-Object Text.StringBuilder;\
+         while($null -ne ($l=[Console]::In.ReadLine())){{\
+           $l=$l.Trim();\
+           if($l -eq '__RS_S1_END__'){{break}};\
+           if($l.Length -gt 0){{[void]$s.Append($l)}}\
+         }};\
+         &([ScriptBlock]::Create($u.GetString([Convert]::FromBase64String($s.ToString()))))"
+    );
     format!(
         "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
-        encode_powershell(&worker)
+        encode_powershell(&stage1)
     )
 }
 
 pub fn windows_worker_loop_script(nonce: &str) -> String {
     format!(
-        "$ErrorActionPreference='Continue'; $ProgressPreference='SilentlyContinue'; \
-         Remove-Module PSReadLine -ErrorAction SilentlyContinue; \
-         function prompt {{ '' }}; \
-         $u=New-Object Text.UTF8Encoding $false; \
-         [Console]::InputEncoding=$u; [Console]::OutputEncoding=$u; $OutputEncoding=$u; \
-         $runner='$ErrorActionPreference=''Continue''; $ProgressPreference=''SilentlyContinue''; $u=New-Object Text.UTF8Encoding $false; [Console]::OutputEncoding=$u; [Console]::InputEncoding=$u; $OutputEncoding=$u; $global:LASTEXITCODE=$null; $Error.Clear(); try {{ & ([ScriptBlock]::Create([IO.File]::ReadAllText($args[0],[Text.Encoding]::UTF8))); $ok=$?; $ec=$LASTEXITCODE; $he=$Error.Count -gt 0; if ($null -ne $ec) {{ exit $ec }}; if ($ok -and -not $he) {{ exit 0 }} else {{ exit 1 }} }} catch {{ [Console]::Error.WriteLine($_.ToString()); exit 1 }}'; \
-         [Console]::Out.WriteLine('__RS_RDY_' + '{nonce}' + '__'); \
-         $sb=New-Object Text.StringBuilder; $id=''; \
-         while ($null -ne ($l=[Console]::In.ReadLine())) {{ \
-           $l=$l.Trim(); \
-           if ($l.StartsWith('__RS_BEGIN__ ')) {{ $id=$l.Substring(13); [void]$sb.Clear(); continue }}; \
-           if ($l.StartsWith('__RS_EXEC__ ')) {{ \
-             $p=Join-Path ([IO.Path]::GetTempPath()) \"rs-$id\"; \
-             $s=\"$p.ps1\"; $r=\"$p.raw\"; $o=\"$p.out\"; $e=\"$p.err\"; \
-             try {{ \
-               [IO.File]::WriteAllBytes($r,[Convert]::FromBase64String($sb.ToString())); \
-               [IO.File]::WriteAllText($s,$runner,$u); \
-               $pr=Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-OutputFormat','Text','-File',$s,$r) -RedirectStandardOutput $o -RedirectStandardError $e -Wait -PassThru -NoNewWindow; \
-               $c=$pr.ExitCode; \
-               $ob=if([IO.File]::Exists($o)){{[Convert]::ToBase64String([IO.File]::ReadAllBytes($o))}}else{{''}}; \
-               $et=if([IO.File]::Exists($e)){{[IO.File]::ReadAllText($e,$u)}}else{{''}}; \
-               if ($et.StartsWith('#< CLIXML')) {{ try {{ \
-                 $x=[xml]($et -replace '^#< CLIXML\\r?\\n',''); \
-                 $pts=@($x.Objs.ChildNodes | Where-Object {{ $_.Name -eq 'S' -and $_.GetAttribute('S') -eq 'Error' }} | ForEach-Object {{ $_.InnerText }}); \
-                 if ($pts.Count -gt 0) {{ $et=($pts -join '') -replace '_x000D__x000A_',\"`r`n\" -replace '_x000A_',\"`n\" -replace '_x000D_',\"`r\" -replace '_x005F_','_' }} \
-               }} catch {{}} }}; \
-               $eb=[Convert]::ToBase64String($u.GetBytes($et)); \
-               [Console]::Out.WriteLine(\"`n__RS_RES_${{id}}__:${{c}}:${{ob}}:${{eb}}:END\") \
-             }} finally {{ \
-               Remove-Item -Force -ErrorAction SilentlyContinue $s,$r,$o,$e; \
-               $id=''; [void]$sb.Clear() \
-             }} \
-           }} elseif ($id -ne '') {{ [void]$sb.Append($l) }} \
+        "$ErrorActionPreference = 'Continue'\r\n\
+         $ProgressPreference = 'SilentlyContinue'\r\n\
+         Remove-Module PSReadLine -ErrorAction SilentlyContinue\r\n\
+         function prompt {{ '' }}\r\n\
+         $u = New-Object System.Text.UTF8Encoding $false\r\n\
+         $ubom = New-Object System.Text.UTF8Encoding $true\r\n\
+         [Console]::InputEncoding = $u\r\n\
+         [Console]::OutputEncoding = $u\r\n\
+         $OutputEncoding = $u\r\n\
+         function Read-SharedBytes($fp) {{\r\n\
+           if (-not [System.IO.File]::Exists($fp)) {{ return ,(New-Object byte[] 0) }}\r\n\
+           $fs = [System.IO.File]::Open($fp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)\r\n\
+           try {{\r\n\
+             $ms = New-Object System.IO.MemoryStream\r\n\
+             $fs.CopyTo($ms)\r\n\
+             return ,($ms.ToArray())\r\n\
+           }} finally {{\r\n\
+             $fs.Dispose()\r\n\
+           }}\r\n\
+         }}\r\n\
+         $runner = @'\r\n\
+$ErrorActionPreference = 'Continue'\r\n\
+$ProgressPreference = 'SilentlyContinue'\r\n\
+$u = New-Object System.Text.UTF8Encoding $false\r\n\
+[Console]::OutputEncoding = $u\r\n\
+[Console]::InputEncoding = $u\r\n\
+$OutputEncoding = $u\r\n\
+$global:LASTEXITCODE = $null\r\n\
+$Error.Clear()\r\n\
+$code = 1\r\n\
+try {{\r\n\
+    & $args[0]\r\n\
+    $ok = $?\r\n\
+    $ec = $LASTEXITCODE\r\n\
+    $he = $Error.Count -gt 0\r\n\
+    if ($null -ne $ec) {{ $code = [int]$ec }}\r\n\
+    elseif ($ok -and -not $he) {{ $code = 0 }}\r\n\
+    else {{ $code = 1 }}\r\n\
+}} catch {{\r\n\
+    [Console]::Error.WriteLine($_.ToString())\r\n\
+    $code = 1\r\n\
+}}\r\n\
+[System.IO.File]::WriteAllText($args[1], \"$code\")\r\n\
+exit $code\r\n\
+'@\r\n\
+         $tp = [System.IO.Path]::GetTempPath()\r\n\
+         $ws = Join-Path $tp 'rs-w-{nonce}.ps1'\r\n\
+         $wi = Join-Path $tp 'rs-i-{nonce}.tmp'\r\n\
+         [System.IO.File]::WriteAllBytes($wi, (New-Object byte[] 0))\r\n\
+         [System.IO.File]::WriteAllText($ws, $runner, $u)\r\n\
+         [Console]::Out.WriteLine('__RS_RDY_' + '{nonce}' + '__')\r\n\
+         [Console]::Out.Flush()\r\n\
+         $sb = New-Object System.Text.StringBuilder\r\n\
+         $id = ''\r\n\
+         try {{\r\n\
+           while ($null -ne ($l = [Console]::In.ReadLine())) {{\r\n\
+             $l = $l.Trim()\r\n\
+             if ($l.StartsWith('__RS_BEGIN__ ')) {{ $id = $l.Substring(13); [void]$sb.Clear(); continue }}\r\n\
+             if ($l.StartsWith('__RS_EXEC__ ')) {{\r\n\
+               $p = Join-Path $tp \"rs-$id\"\r\n\
+               $r = \"$p.cmd.ps1\"; $o = \"$p.out\"; $e = \"$p.err\"; $ecF = \"$p.ec\"\r\n\
+               try {{\r\n\
+                 $cmdText = $u.GetString([Convert]::FromBase64String($sb.ToString()))\r\n\
+                 [System.IO.File]::WriteAllText($r, $cmdText, $ubom)\r\n\
+                 $argStr = \"-NoLogo -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -OutputFormat Text -File `\"$ws`\" `\"$r`\" `\"$ecF`\"\"\r\n\
+                 $pr = Start-Process -FilePath 'powershell.exe' -ArgumentList $argStr -RedirectStandardInput $wi -RedirectStandardOutput $o -RedirectStandardError $e -PassThru -NoNewWindow\r\n\
+                 $pr.WaitForExit()\r\n\
+                 $c = if ([System.IO.File]::Exists($ecF)) {{ [int]([System.IO.File]::ReadAllText($ecF).Trim()) }} elseif ($null -ne $pr.ExitCode) {{ [int]$pr.ExitCode }} else {{ 1 }}\r\n\
+                 $outB = Read-SharedBytes $o\r\n\
+                 $errB = Read-SharedBytes $e\r\n\
+                 $ob = [Convert]::ToBase64String($outB)\r\n\
+                 $et = $u.GetString($errB)\r\n\
+                 if ($et.StartsWith('#< CLIXML')) {{\r\n\
+                   try {{\r\n\
+                     $x = [xml]($et -replace '^#< CLIXML\\r?\\n', '')\r\n\
+                     $pts = @($x.Objs.ChildNodes | Where-Object {{ $_.Name -eq 'S' -and $_.GetAttribute('S') -eq 'Error' }} | ForEach-Object {{ $_.InnerText }})\r\n\
+                     if ($pts.Count -gt 0) {{\r\n\
+                       $et = ($pts -join '') -replace '_x000D__x000A_', \"`r`n\" -replace '_x000A_', \"`n\" -replace '_x000D_', \"`r\" -replace '_x005F_', '_'\r\n\
+                     }}\r\n\
+                   }} catch {{}}\r\n\
+                 }}\r\n\
+                 $eb = [Convert]::ToBase64String($u.GetBytes($et))\r\n\
+                 [Console]::Out.WriteLine(\"`n__RS_RES_${{id}}__:${{c}}:${{ob}}:${{eb}}:END\")\r\n\
+                 [Console]::Out.Flush()\r\n\
+               }} catch {{\r\n\
+                 $eb = [Convert]::ToBase64String($u.GetBytes($_.ToString()))\r\n\
+                 [Console]::Out.WriteLine(\"`n__RS_RES_${{id}}__:1::${{eb}}:END\")\r\n\
+                 [Console]::Out.Flush()\r\n\
+               }} finally {{\r\n\
+                 Remove-Item -Force -ErrorAction SilentlyContinue $r, $o, $e, $ecF\r\n\
+                 $id = ''; [void]$sb.Clear()\r\n\
+               }}\r\n\
+             }} elseif ($id -ne '' -and $l.Length -gt 0) {{\r\n\
+               [void]$sb.Append($l)\r\n\
+             }}\r\n\
+           }}\r\n\
+         }} finally {{\r\n\
+           Remove-Item -Force -ErrorAction SilentlyContinue $ws, $wi\r\n\
          }}"
     )
 }
@@ -1186,8 +1337,8 @@ mod tests {
     fn windows_bootstrap_fits_under_cmd_line_limit_and_preserves_exit_status_logic() {
         let cmd = windows_worker_bootstrap_command("0123456789abcdef0123456789abcdef");
         assert!(
-            cmd.len() < 7500,
-            "Windows bootstrap length {} must stay below cmd.exe 8191 limit",
+            cmd.len() < 1600,
+            "Windows Stage-1 bootstrap length {} must stay well below ConPTY 4096 input queue",
             cmd.len()
         );
         let loop_script = windows_worker_loop_script("nonce");

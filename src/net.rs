@@ -7,9 +7,7 @@ use hbb_common::{
     log,
     message_proto::*,
     protobuf::Message as ProtoMessage,
-    rendezvous_proto::{
-        ConnType, KeyExchange, NatType, PunchHoleRequest, RendezvousMessage, RequestRelay,
-    },
+    rendezvous_proto::{ConnType, NatType, PunchHoleRequest, RendezvousMessage, RequestRelay},
     socket_client,
     sodiumoxide::crypto::{box_, secretbox, sign},
     tokio::time,
@@ -64,8 +62,6 @@ pub async fn connect_and_authenticate(
         .await
         .with_context(|| format!("Failed to connect to rendezvous server {rendezvous_addr}"))?;
 
-    attempt_secure_tcp(&mut socket, &rs_pk).await?;
-
     let mut msg_out = RendezvousMessage::new();
     msg_out.set_punch_hole_request(PunchHoleRequest {
         id: device_id.to_owned(),
@@ -78,7 +74,7 @@ pub async fn connect_and_authenticate(
     });
     send_msg(&mut socket, &msg_out, "punch_hole_request").await?;
 
-    let rmsg = recv_rendezvous_msg(&mut socket, "wait_rendezvous_response").await?;
+    let rmsg = recv_non_kx_rendezvous_msg(&mut socket, "wait_rendezvous_response").await?;
     drop(socket);
 
     let (mut peer_pk_from_server, relay_server, relay_uuid, try_direct) = match rmsg.union {
@@ -139,7 +135,6 @@ pub async fn connect_and_authenticate(
                 let (allocated_relay, allocated_uuid, fallback_pk) =
                     request_relay_via_rendezvous(
                         &rendezvous_addr,
-                        &rs_pk,
                         &cfg.key,
                         device_id,
                         &relay_server,
@@ -278,7 +273,6 @@ pub async fn connect_and_authenticate(
 
 async fn request_relay_via_rendezvous(
     rendezvous_addr: &str,
-    rs_pk: &sign::PublicKey,
     licence_key: &str,
     device_id: &str,
     preferred_relay: &str,
@@ -287,8 +281,6 @@ async fn request_relay_via_rendezvous(
     let mut socket = socket_client::connect_tcp(rendezvous_addr.to_owned(), CONNECT_TIMEOUT)
         .await
         .with_context(|| format!("Failed to reconnect to {rendezvous_addr} for relay request"))?;
-
-    attempt_secure_tcp(&mut socket, rs_pk).await?;
 
     let requested_uuid = uuid::Uuid::new_v4().to_string();
     let mut msg_out = RendezvousMessage::new();
@@ -479,41 +471,20 @@ pub(crate) async fn send_msg(
     Ok(())
 }
 
-async fn attempt_secure_tcp(conn: &mut Stream, rs_pk: &sign::PublicKey) -> Result<()> {
-    match hbb_common::timeout(3000, conn.next()).await {
-        Ok(Some(Ok(bytes))) => {
-            let Ok(rmsg) = RendezvousMessage::parse_from_bytes(&bytes) else {
-                return Ok(());
-            };
-            let Some(hbb_common::rendezvous_proto::rendezvous_message::Union::KeyExchange(ex)) =
-                rmsg.union
-            else {
-                return Ok(());
-            };
-            if ex.keys.len() != 1 {
-                return Ok(());
-            }
-            let Ok(their_pk_b) = sign::verify(&ex.keys[0], rs_pk) else {
-                return Ok(());
-            };
-            let Some(their_pk) = get_pk(&their_pk_b) else {
-                return Ok(());
-            };
-            let (av, sv, enc) = create_symmetric_key_msg(their_pk);
-            let mut mo = RendezvousMessage::new();
-            mo.set_key_exchange(KeyExchange {
-                keys: vec![av.into(), sv.into()],
-                ..Default::default()
-            });
-            send_msg(conn, &mo, "key_exchange_response").await?;
-            conn.set_key(enc);
-            log::debug!("Encrypted rendezvous channel established");
+async fn recv_non_kx_rendezvous_msg(conn: &mut Stream, step: &str) -> Result<RendezvousMessage> {
+    let deadline = time::Instant::now() + Duration::from_millis(CONNECT_TIMEOUT);
+    loop {
+        let rmsg = time::timeout_at(deadline, recv_rendezvous_msg(conn, step))
+            .await
+            .with_context(|| format!("[{step}] timeout"))??;
+        if matches!(
+            rmsg.union,
+            Some(hbb_common::rendezvous_proto::rendezvous_message::Union::KeyExchange(_))
+        ) {
+            continue;
         }
-        Ok(Some(Err(e))) => log::warn!("Rendezvous secure_tcp stream warning: {e}"),
-        Ok(None) => bail!("Rendezvous server closed connection immediately"),
-        Err(_) => log::debug!("Rendezvous server did not initiate KeyExchange within 3s"),
+        return Ok(rmsg);
     }
-    Ok(())
 }
 
 fn get_pk(pk: &[u8]) -> Option<[u8; 32]> {
