@@ -11,9 +11,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # ── Check if version changed (compare Cargo.toml with latest tag) ──
+  # ── Always validate formatting/lints and full unit/integration tests ──
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
 
+  # ── Check if version changed (only on push to default branches after validate) ──
   check-version:
+    needs: validate
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -29,12 +41,12 @@ jobs:
       - id: version
         run: |
           VER=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-          echo "version=$VER" >> $GITHUB_OUTPUT
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-          LATEST_TAG=$(git tag --sort=-v:refname | grep '^v' | head -1)
+          LATEST_TAG=$(git tag --sort=-v:refname | grep '^v' | head -1 || true)
           if [ -z "$LATEST_TAG" ]; then
             echo "No previous tag, creating v$VER"
-            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "changed=true" >> "$GITHUB_OUTPUT"
             git tag "v$VER"
             git push origin "v$VER"
             exit 0
@@ -43,22 +55,13 @@ jobs:
           LATEST_VER="${LATEST_TAG#v}"
           if [ "$VER" != "$LATEST_VER" ]; then
             echo "Version changed: $LATEST_VER -> $VER"
-            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "changed=true" >> "$GITHUB_OUTPUT"
             git tag "v$VER"
             git push origin "v$VER"
           else
             echo "Version unchanged ($VER), skipping release builds"
-            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
-
-  # ── Quick validation (always runs) ────────────────────────────────
-
-  quick-check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check
 
   # ── Build + release (only if version changed) ─────────────────────
 

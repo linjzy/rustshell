@@ -1,82 +1,56 @@
+use crate::{
+    config::{validate_device_id, McpConfigProvider},
+    terminal::{TerminalSessionPool, MAX_COMMAND_BYTES, MAX_EXEC_TIMEOUT_SECONDS},
+    transfer::{
+        file_fingerprint_async, FileSessionPool, FileSnapshot, ProgressCallback, TransferJobSpec,
+    },
+    tunnel::{
+        TunnelManager, DEFAULT_TUNNEL_IDLE_TIMEOUT_SECONDS, MAX_TUNNEL_IDLE_TIMEOUT_SECONDS,
+    },
+};
 use rmcp::{
-    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_handler,
-    tool_router, ServerHandler, ServiceExt,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, ProgressNotificationParam, ProgressToken, RequestMetaObject},
+    schemars, tool, tool_handler, tool_router, Peer, RoleServer, ServerHandler, ServiceExt,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
-    task::JoinHandle,
-};
+use tokio_util::sync::CancellationToken;
 
 const MAX_ERROR_BYTES: usize = 16 * 1024;
-const MAX_EXEC_TIMEOUT_SECONDS: u64 = 300;
-const MAX_FILE_RESUME_RECONNECTS: usize = 32;
-const MAX_SAME_HIGH_WATER_RECONNECTS: usize = 2;
-const SESSION_START_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct RustDeskMcp {
-    wrapper: Arc<PathBuf>,
-    sessions: Arc<Mutex<HashMap<(SessionChannel, String), SessionSlot>>>,
-    start_failures: Arc<Mutex<HashMap<(SessionChannel, String), StartFailure>>>,
+    config: McpConfigProvider,
+    terminals: TerminalSessionPool,
+    files: FileSessionPool,
+    tunnels: TunnelManager,
 }
 
-type SessionSlot = Arc<Mutex<Option<SessionProcess>>>;
-
-struct StartFailure {
-    retry_after: Instant,
-    error: String,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum SessionChannel {
-    Terminal,
-    File,
-}
-
-impl SessionChannel {
-    fn wrapper_action(self) -> &'static str {
-        match self {
-            Self::Terminal => "session",
-            Self::File => "file-session",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Terminal => "terminal",
-            Self::File => "file",
-        }
-    }
-}
-
-struct SessionProcess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: Lines<BufReader<ChildStdout>>,
-    _stderr_task: JoinHandle<()>,
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListPathParams {
+    /// Exact RustDesk device ID returned by rustdesk_list_devices.
+    pub device_id: String,
+    /// Exact directory or file path on the remote device (use "/" on Windows to list logical drives).
+    pub remote_path: String,
+    /// Include hidden files/directories when listing a directory. Defaults to false.
+    #[serde(default)]
+    pub include_hidden: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RunCommandParams {
     /// Exact RustDesk device ID returned by rustdesk_list_devices.
     pub device_id: String,
-    /// One command interpreted by PowerShell on Windows or /bin/sh on macOS/Linux.
+    /// One command or script (up to 64 KiB) interpreted by PowerShell on Windows or /bin/sh on macOS/Linux.
     pub command: String,
     /// Hard command timeout in seconds, from 1 through 300. Defaults to 60.
+    #[schemars(range(min = 1, max = 300))]
     pub timeout_seconds: Option<u64>,
 }
 
@@ -86,8 +60,11 @@ pub struct UploadFileParams {
     pub device_id: String,
     /// Existing regular file on the MCP host.
     pub local_path: String,
-    /// Exact destination file path on the remote device. Existing files are overwritten.
+    /// Exact destination file path on the remote device.
     pub remote_path: String,
+    /// Whether to overwrite an existing remote file. Defaults to true.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -96,493 +73,83 @@ pub struct DownloadFileParams {
     pub device_id: String,
     /// Exact existing regular-file path on the remote device.
     pub remote_path: String,
-    /// Exact destination file path on the MCP host. Existing files are overwritten.
+    /// Exact destination file path on the MCP host.
     pub local_path: String,
+    /// Whether to overwrite an existing local file. Defaults to true.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
-struct ProcessOutput {
-    success: bool,
-    stdout: String,
-    stderr: String,
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OpenTunnelParams {
+    /// Exact RustDesk device ID returned by rustdesk_list_devices.
+    pub device_id: String,
+    /// Target TCP port on the remote network (1..=65535).
+    #[schemars(range(min = 1, max = 65535))]
+    pub remote_port: u16,
+    /// Target host reachable from the remote device. Defaults to "127.0.0.1".
+    #[serde(default)]
+    pub remote_host: Option<String>,
+    /// Local TCP port to bind on the MCP host. Omit or pass 0 to auto-allocate a free port.
+    #[serde(default)]
+    pub local_port: Option<u16>,
+    /// Local bind IP/interface on the MCP host. Defaults to "127.0.0.1".
+    #[serde(default)]
+    pub bind_host: Option<String>,
+    /// Auto-close the tunnel after this many idle seconds with zero active connections (10..=86400). Defaults to 1800.
+    #[schemars(range(min = 10, max = 86400))]
+    #[serde(default)]
+    pub idle_timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListTunnelsParams {
+    /// Optional device_id filter; omit to list all active tunnels.
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CloseTunnelParams {
+    /// Exact tunnel_id returned by rustdesk_open_tunnel or rustdesk_list_tunnels.
+    #[serde(default)]
+    pub tunnel_id: Option<String>,
+    /// Optional device_id filter when `all` is true.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// Set true to close all active tunnels (or all tunnels for `device_id`).
+    #[serde(default)]
+    pub all: Option<bool>,
 }
 
 impl RustDeskMcp {
-    pub fn new(wrapper: PathBuf) -> Self {
+    pub fn new(config: McpConfigProvider) -> Self {
         Self {
-            wrapper: Arc::new(wrapper),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            start_failures: Arc::new(Mutex::new(HashMap::new())),
+            terminals: TerminalSessionPool::new(config.clone()),
+            files: FileSessionPool::new(config.clone()),
+            tunnels: TunnelManager::new(config.clone()),
+            config,
         }
     }
-
-    async fn run_wrapper(
-        &self,
-        args: &[String],
-        timeout: Duration,
-    ) -> Result<ProcessOutput, String> {
-        let mut command = Command::new(self.wrapper.as_ref());
-        command
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-
-        let child = command
-            .spawn()
-            .map_err(|error| format!("failed to start RustShell wrapper: {error}"))?;
-        let output = tokio::time::timeout(timeout, child.wait_with_output())
-            .await
-            .map_err(|_| format!("RustShell wrapper exceeded {} seconds", timeout.as_secs()))?
-            .map_err(|error| format!("failed while waiting for RustShell wrapper: {error}"))?;
-
-        Ok(ProcessOutput {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: truncate_text(String::from_utf8_lossy(&output.stderr).into_owned()),
-        })
-    }
-
-    async fn session_slot(&self, channel: SessionChannel, device_id: &str) -> SessionSlot {
-        let mut sessions = self.sessions.lock().await;
-        sessions
-            .entry((channel, device_id.to_owned()))
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone()
-    }
-
-    async fn start_session(
-        &self,
-        channel: SessionChannel,
-        device_id: &str,
-    ) -> Result<SessionProcess, String> {
-        let mut command = Command::new(self.wrapper.as_ref());
-        command
-            .args([channel.wrapper_action(), device_id])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("failed to start {} session: {error}", channel.name()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("{} session has no stdin", channel.name()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("{} session has no stdout", channel.name()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| format!("{} session has no stderr", channel.name()))?;
-        let stderr_capture = Arc::new(Mutex::new(String::new()));
-        let capture = Arc::clone(&stderr_capture);
-        let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let mut captured = capture.lock().await;
-                if captured.len() < MAX_ERROR_BYTES {
-                    captured.push_str(&line);
-                    captured.push('\n');
-                    if captured.len() > MAX_ERROR_BYTES {
-                        *captured = truncate_text(std::mem::take(&mut *captured));
-                    }
-                }
-            }
-        });
-        let mut stdout = BufReader::new(stdout).lines();
-        let ready = match tokio::time::timeout(Duration::from_secs(45), stdout.next_line()).await {
-            Err(_) => {
-                return Err(startup_failure(
-                    child,
-                    stderr_task,
-                    stderr_capture,
-                    format!(
-                        "{} session did not become ready in 45 seconds",
-                        channel.name()
-                    ),
-                )
-                .await)
-            }
-            Ok(Err(error)) => {
-                return Err(startup_failure(
-                    child,
-                    stderr_task,
-                    stderr_capture,
-                    format!(
-                        "failed to read {} session readiness: {error}",
-                        channel.name()
-                    ),
-                )
-                .await)
-            }
-            Ok(Ok(None)) => {
-                return Err(startup_failure(
-                    child,
-                    stderr_task,
-                    stderr_capture,
-                    format!("{} session exited before becoming ready", channel.name()),
-                )
-                .await)
-            }
-            Ok(Ok(Some(ready))) => ready,
-        };
-        let ready: Value = match serde_json::from_str(&ready) {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(startup_failure(
-                    child,
-                    stderr_task,
-                    stderr_capture,
-                    format!("invalid {} session readiness JSON: {error}", channel.name()),
-                )
-                .await)
-            }
-        };
-        if ready.get("type").and_then(Value::as_str) != Some("ready")
-            || ready.get("channel").and_then(Value::as_str) != Some(channel.name())
-            || ready.get("device_id").and_then(Value::as_str) != Some(device_id)
-        {
-            return Err(startup_failure(
-                child,
-                stderr_task,
-                stderr_capture,
-                format!(
-                    "{} session readiness did not match device {device_id}",
-                    channel.name()
-                ),
-            )
-            .await);
-        }
-
-        Ok(SessionProcess {
-            child,
-            stdin,
-            stdout,
-            _stderr_task: stderr_task,
-        })
-    }
-
-    async fn call_session(
-        &self,
-        channel: SessionChannel,
-        device_id: &str,
-        request: Value,
-        timeout: Option<Duration>,
-    ) -> Result<Value, String> {
-        let slot = self.session_slot(channel, device_id).await;
-        let mut session = slot.lock().await;
-        let mut reused = false;
-
-        if let Some(process) = session.as_mut() {
-            match process.child.try_wait() {
-                Ok(None) => reused = true,
-                Ok(Some(_)) => *session = None,
-                Err(error) => {
-                    *session = None;
-                    return Err(format!(
-                        "failed to inspect {} session before request: {error}",
-                        channel.name()
-                    ));
-                }
-            }
-        }
-        if session.is_none() {
-            let failure_key = (channel, device_id.to_owned());
-            {
-                let mut failures = self.start_failures.lock().await;
-                if let Some(failure) = failures.get(&failure_key) {
-                    if failure.retry_after > Instant::now() {
-                        let remaining = failure
-                            .retry_after
-                            .saturating_duration_since(Instant::now())
-                            .as_secs_f64();
-                        return Err(format!(
-                            "{} session startup retry suppressed for {:.1}s after previous failure: {}",
-                            channel.name(),
-                            remaining,
-                            failure.error
-                        ));
-                    }
-                    failures.remove(&failure_key);
-                }
-            }
-            match self.start_session(channel, device_id).await {
-                Ok(process) => {
-                    self.start_failures.lock().await.remove(&failure_key);
-                    *session = Some(process);
-                }
-                Err(error) => {
-                    self.start_failures.lock().await.insert(
-                        failure_key,
-                        StartFailure {
-                            retry_after: Instant::now() + SESSION_START_FAILURE_COOLDOWN,
-                            error: error.clone(),
-                        },
-                    );
-                    return Err(error);
-                }
-            }
-        }
-
-        let process = session.as_mut().expect("session initialized");
-        let mut encoded = serde_json::to_vec(&request)
-            .map_err(|error| format!("failed to encode session request: {error}"))?;
-        encoded.push(b'\n');
-        let exchange = async {
-            process.stdin.write_all(&encoded).await.map_err(|error| {
-                format!(
-                    "failed to write {} session request: {error}",
-                    channel.name()
-                )
-            })?;
-            process.stdin.flush().await.map_err(|error| {
-                format!(
-                    "failed to flush {} session request: {error}",
-                    channel.name()
-                )
-            })?;
-            process
-                .stdout
-                .next_line()
-                .await
-                .map_err(|error| {
-                    format!(
-                        "failed to read {} session response: {error}",
-                        channel.name()
-                    )
-                })?
-                .ok_or_else(|| {
-                    format!(
-                        "{} session closed before returning a response",
-                        channel.name()
-                    )
-                })
-        };
-        let response = match timeout {
-            Some(timeout) => match tokio::time::timeout(timeout, exchange).await {
-                Ok(response) => response,
-                Err(_) => {
-                    *session = None;
-                    return Err(format!(
-                        "{} session response exceeded {} seconds",
-                        channel.name(),
-                        timeout.as_secs()
-                    ));
-                }
-            },
-            None => exchange.await,
-        };
-        let line = match response {
-            Ok(line) => line,
-            Err(error) => {
-                *session = None;
-                return Err(error);
-            }
-        };
-        let mut value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(error) => {
-                *session = None;
-                return Err(format!(
-                    "invalid {} session response JSON: {error}",
-                    channel.name()
-                ));
-            }
-        };
-        let reconnect = response_requires_reconnect(&value);
-        if let Some(object) = value.as_object_mut() {
-            object.insert("session_reused".to_owned(), Value::Bool(reused));
-            object.insert(
-                "session_channel".to_owned(),
-                Value::String(channel.name().to_owned()),
-            );
-            object.insert(
-                "connection_policy".to_owned(),
-                Value::String("reuse_until_disconnect_or_300s_idle".to_owned()),
-            );
-        }
-        if reconnect {
-            *session = None;
-        }
-        Ok(value)
-    }
-
-    async fn call_file_session(&self, device_id: &str, request: Value) -> Result<Value, String> {
-        let mut resume_reconnects = 0;
-        let mut same_high_water_reconnects = 0;
-        let mut initial_session_reused = None;
-        let mut last_progress = file_request_progress(&request);
-
-        loop {
-            let mut value = self
-                .call_session(SessionChannel::File, device_id, request.clone(), None)
-                .await?;
-            if initial_session_reused.is_none() {
-                initial_session_reused = value.get("session_reused").and_then(Value::as_bool);
-            }
-
-            let can_resume = file_response_can_resume(&value);
-            let progress = value
-                .get("progress_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| file_request_progress(&request));
-            let made_progress = file_response_made_progress(&value, last_progress);
-            if can_resume && file_response_only_replayed_u32_tail(&value, last_progress) {
-                same_high_water_reconnects += 1;
-            } else if progress > last_progress {
-                same_high_water_reconnects = 0;
-            }
-            let chunk_fallback_required =
-                same_high_water_reconnects >= MAX_SAME_HIGH_WATER_RECONNECTS;
-            if can_resume
-                && made_progress
-                && !chunk_fallback_required
-                && resume_reconnects < MAX_FILE_RESUME_RECONNECTS
-            {
-                last_progress = last_progress.max(progress);
-                resume_reconnects += 1;
-                continue;
-            }
-
-            if let Some(object) = value.as_object_mut() {
-                object.insert(
-                    "resume_reconnects".to_owned(),
-                    Value::from(resume_reconnects as u64),
-                );
-                object.insert(
-                    "automatic_resume_limit".to_owned(),
-                    Value::from(MAX_FILE_RESUME_RECONNECTS as u64),
-                );
-                object.insert(
-                    "same_high_water_reconnects".to_owned(),
-                    Value::from(same_high_water_reconnects as u64),
-                );
-                object.insert(
-                    "same_high_water_limit".to_owned(),
-                    Value::from(MAX_SAME_HIGH_WATER_RECONNECTS as u64),
-                );
-                object.insert(
-                    "chunk_fallback_required".to_owned(),
-                    Value::Bool(chunk_fallback_required),
-                );
-                object.insert(
-                    "initial_session_reused".to_owned(),
-                    Value::Bool(initial_session_reused.unwrap_or(false)),
-                );
-                object.insert("replayed".to_owned(), Value::Bool(false));
-                object.insert(
-                    "resume_stalled".to_owned(),
-                    Value::Bool(can_resume && (!made_progress || chunk_fallback_required)),
-                );
-                object.insert(
-                    "resume_exhausted".to_owned(),
-                    Value::Bool(
-                        can_resume
-                            && made_progress
-                            && resume_reconnects == MAX_FILE_RESUME_RECONNECTS,
-                    ),
-                );
-            }
-            return Ok(value);
-        }
-    }
-}
-
-async fn startup_failure(
-    mut child: Child,
-    stderr_task: JoinHandle<()>,
-    stderr_capture: Arc<Mutex<String>>,
-    reason: String,
-) -> String {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), stderr_task).await;
-    let stderr = stderr_capture.lock().await.trim().to_owned();
-    if stderr.is_empty() {
-        reason
-    } else {
-        format!("{reason}; wrapper stderr: {}", truncate_text(stderr))
-    }
-}
-
-fn file_response_can_resume(value: &Value) -> bool {
-    value.get("stage").and_then(Value::as_str) == Some("session_disconnected")
-        && value.get("resume_supported").and_then(Value::as_bool) == Some(true)
-        && value.get("partial_preserved").and_then(Value::as_bool) == Some(true)
-}
-
-fn response_requires_reconnect(value: &Value) -> bool {
-    value
-        .get("reconnect_on_next_call")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| value.get("stage").and_then(Value::as_str) == Some("session_disconnected"))
-}
-
-fn file_response_made_progress(value: &Value, last_progress: u64) -> bool {
-    value
-        .get("progress_bytes")
-        .and_then(Value::as_u64)
-        .is_some_and(|progress| progress > last_progress)
-        || value
-            .get("attempt_bytes")
-            .and_then(Value::as_u64)
-            .is_some_and(|attempt| attempt > 0)
-}
-
-fn file_response_only_replayed_u32_tail(value: &Value, last_progress: u64) -> bool {
-    last_progress > u64::from(u32::MAX)
-        && value
-            .get("progress_bytes")
-            .and_then(Value::as_u64)
-            .is_some_and(|progress| progress <= last_progress)
-        && value
-            .get("attempt_bytes")
-            .and_then(Value::as_u64)
-            .is_some_and(|attempt| attempt > 0)
-}
-
-fn file_request_progress(request: &Value) -> u64 {
-    if request.get("operation").and_then(Value::as_str) != Some("pull") {
-        return 0;
-    }
-    request
-        .get("local_path")
-        .and_then(Value::as_str)
-        .and_then(|path| std::fs::metadata(format!("{path}.download")).ok())
-        .map(|metadata| metadata.len())
-        .unwrap_or(0)
 }
 
 #[tool_router]
 impl RustDeskMcp {
     #[tool(
         name = "rustdesk_list_devices",
-        description = "Read the live RustDesk peer TOML files now and return the current saved-device list without opening a remote connection. Use once when resolving a target for a task; refresh only when the target changes, the user asks, matching is ambiguous, or device/session validation fails."
+        description = "Read the live RustDesk peer TOML files natively and return the current saved-device list (including id, hostname, alias, platform, username) without opening a remote connection. Call once when resolving a target for a task; refresh only when the target changes, the user asks, matching is ambiguous, or device/session validation fails.",
+        annotations(
+            title = "List Saved RustDesk Devices",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_devices(&self) -> CallToolResult {
-        let args = vec!["devices".to_owned(), "--json".to_owned()];
-        let output = match self.run_wrapper(&args, Duration::from_secs(15)).await {
-            Ok(output) => output,
-            Err(error) => return tool_error("devices", error),
-        };
-        if !output.success {
-            return tool_error("devices", output.stderr);
-        }
-
-        let devices: Value = match serde_json::from_str(output.stdout.trim()) {
-            Ok(Value::Array(devices)) => Value::Array(devices),
-            Ok(_) => return tool_error("devices", "wrapper returned a non-array device list"),
-            Err(error) => {
-                return tool_error(
-                    "devices",
-                    format!("invalid device JSON from wrapper: {error}"),
-                )
-            }
+        let devices = match self.config.list_devices().await {
+            Ok(devices) => devices,
+            Err(error) => return tool_error("devices", format!("{error:#}")),
         };
         CallToolResult::structured(json!({
             "ok": true,
@@ -593,18 +160,72 @@ impl RustDeskMcp {
     }
 
     #[tool(
+        name = "rustdesk_list_path",
+        description = "Inspect a remote directory or single file through the reusable RustDesk file-transfer channel without opening a terminal. Returns `exists`, `kind` (`dir`, `file`, `drive`, `missing`, etc.), file size/mtime metadata, or directory entries. On Windows remotes, pass `/` to list logical drives.",
+        annotations(
+            title = "Inspect Remote Directory or File",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn list_path(
+        &self,
+        Parameters(params): Parameters<ListPathParams>,
+        cancel: CancellationToken,
+    ) -> CallToolResult {
+        if let Err(error) = validate_device_id(&params.device_id) {
+            return tool_error("validate_device", error);
+        }
+        if params.remote_path.trim().is_empty() {
+            return tool_error("validate_remote_path", "remote_path cannot be empty");
+        }
+        match self
+            .files
+            .list_path(
+                &params.device_id,
+                params.remote_path,
+                params.include_hidden.unwrap_or(false),
+                cancel,
+            )
+            .await
+        {
+            Ok(outcome) => match serde_json::to_value(outcome) {
+                Ok(val) => CallToolResult::structured(val),
+                Err(err) => tool_error("serialize_result", err.to_string()),
+            },
+            Err(error) => session_error("file_session", error),
+        }
+    }
+
+    #[tool(
         name = "rustdesk_run_command",
-        description = "Run one bounded command through the per-device reusable terminal session and return its real exit code, stdout, stderr, authenticated device identity, platform, duration, and whether the connection was reused. Resolve the target once at task start; do not relist before each command on the same authenticated device. The command may change remote state."
+        description = "Run one bounded command or script (up to 64 KiB) through the per-device reusable terminal worker and return its real exit code, stdout, stderr, authenticated device identity, platform, duration, and connection reuse details. Timed-out or cancelled commands isolate and close only the active terminal_id while keeping the authenticated connection reusable, and never replay an interrupted command.",
+        annotations(
+            title = "Run Remote Command",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn run_command(
         &self,
         Parameters(params): Parameters<RunCommandParams>,
+        cancel: CancellationToken,
     ) -> CallToolResult {
         if let Err(error) = validate_device_id(&params.device_id) {
             return tool_error("validate_device", error);
         }
         if params.command.trim().is_empty() {
             return tool_error("validate_command", "command cannot be empty");
+        }
+        if params.command.len() > MAX_COMMAND_BYTES {
+            return tool_error(
+                "validate_command",
+                format!("command exceeds {MAX_COMMAND_BYTES} bytes"),
+            );
         }
         let timeout_seconds = params.timeout_seconds.unwrap_or(60);
         if !(1..=MAX_EXEC_TIMEOUT_SECONDS).contains(&timeout_seconds) {
@@ -614,22 +235,20 @@ impl RustDeskMcp {
             );
         }
 
-        let value = match self
-            .call_session(
-                SessionChannel::Terminal,
-                &params.device_id,
-                json!({
-                    "command": params.command,
-                    "timeout_seconds": timeout_seconds
-                }),
-                Some(Duration::from_secs(timeout_seconds + 15)),
-            )
+        let outcome = match self
+            .terminals
+            .run_command(&params.device_id, params.command, timeout_seconds, cancel)
             .await
         {
-            Ok(value) => value,
+            Ok(outcome) => outcome,
             Err(error) => return session_error("terminal_session", error),
         };
-        if value.get("ok").and_then(Value::as_bool) == Some(true) {
+
+        let value = match serde_json::to_value(&outcome) {
+            Ok(val) => val,
+            Err(err) => return tool_error("serialize_result", err.to_string()),
+        };
+        if outcome.ok {
             CallToolResult::structured(value)
         } else {
             CallToolResult::structured_error(value)
@@ -638,11 +257,21 @@ impl RustDeskMcp {
 
     #[tool(
         name = "rustdesk_upload_file",
-        description = "Upload one local regular file, including large files, through the per-device reusable file-transfer session and return byte count, local SHA-256, resume offset, and connection reuse details. There is no server-side total-duration limit; before the first confirmed data progress the transfer stops after 45 seconds without protocol progress, and after progress starts it stops after 300 seconds of idle time. A confirmed mid-transfer disconnect reconnects only when that connection transferred data, up to 32 times. RustDesk's 32-bit resume offset can retransmit the tail after 4 GiB, but never restarts the whole file; two reconnects without a higher persisted byte count return chunk_fallback_required instead of looping. Existing remote files are overwritten. Reuse the target resolved for the current task."
+        description = "Upload one local regular file, including >4 GiB files, through the per-device reusable file-transfer session and return byte count, local SHA-256, resume offset, and connection reuse details. Emits live MCP progress notifications when a progressToken is supplied, reconnects up to 32 times on confirmed mid-transfer disconnects with data progress, and automatically completes >4 GiB tails via verified chunks if RustDesk's 32-bit resume offset stalls. Set `overwrite: false` to prevent overwriting an existing remote target.",
+        annotations(
+            title = "Upload File to Remote Device",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn upload_file(
         &self,
         Parameters(params): Parameters<UploadFileParams>,
+        peer: Peer<RoleServer>,
+        meta: RequestMetaObject,
+        cancel: CancellationToken,
     ) -> CallToolResult {
         if let Err(error) = validate_device_id(&params.device_id) {
             return tool_error("validate_device", error);
@@ -651,33 +280,41 @@ impl RustDeskMcp {
             return tool_error("validate_remote_path", "remote_path cannot be empty");
         }
         let local_path = PathBuf::from(&params.local_path);
-        let (bytes, sha256) = match file_fingerprint(&local_path) {
-            Ok(value) => value,
+        let snapshot_before = match FileSnapshot::capture(&local_path) {
+            Ok(snap) => snap,
             Err(error) => return tool_error("validate_local_file", error),
         };
 
+        let progress_cb = make_progress_callback(peer, meta.get_progress_token(), "uploading");
         let mut value = match self
-            .call_file_session(
+            .files
+            .transfer_with_resume(
                 &params.device_id,
-                json!({
-                    "operation": "push",
-                    "local_path": params.local_path.clone(),
-                    "remote_path": params.remote_path.clone()
-                }),
+                TransferJobSpec {
+                    is_upload: true,
+                    local_path: local_path.clone(),
+                    remote_path: params.remote_path.clone(),
+                    overwrite: params.overwrite.unwrap_or(true),
+                    cancel,
+                    progress_cb,
+                },
+                Some(&self.terminals),
             )
             .await
         {
-            Ok(value) => value,
+            Ok(val) => val,
             Err(error) => return session_error("file_session", error),
         };
+
         if value.get("ok").and_then(Value::as_bool) != Some(true) {
             return CallToolResult::structured_error(value);
         }
-        let (verified_bytes, verified_sha256) = match file_fingerprint(&local_path) {
-            Ok(value) => value,
+
+        let (snapshot_after, sha256) = match file_fingerprint_async(local_path.clone()).await {
+            Ok(res) => res,
             Err(error) => return tool_error("verify_local_file", error),
         };
-        if verified_bytes != bytes || verified_sha256 != sha256 {
+        if snapshot_after != snapshot_before {
             return tool_error(
                 "local_changed_during_transfer",
                 format!(
@@ -686,8 +323,9 @@ impl RustDeskMcp {
                 ),
             );
         }
+
         if let Some(object) = value.as_object_mut() {
-            object.insert("bytes".to_owned(), Value::from(bytes));
+            object.insert("bytes".to_owned(), Value::from(snapshot_after.size));
             object.insert("sha256".to_owned(), Value::String(sha256));
             object.insert("stage".to_owned(), Value::String("remote_done".to_owned()));
         }
@@ -696,11 +334,21 @@ impl RustDeskMcp {
 
     #[tool(
         name = "rustdesk_download_file",
-        description = "Download one remote regular file, including large files, through the per-device reusable file-transfer session and return byte count, SHA-256, resume offset, and connection reuse details. There is no server-side total-duration limit; before the first confirmed data progress the transfer stops after 45 seconds without protocol progress, and after progress starts it stops after 300 seconds of idle time. A confirmed mid-transfer disconnect reconnects only when that connection transferred data, up to 32 times; if stalled or exhausted, the partial file remains resumable on the next call. RustDesk's 32-bit resume offset can retransmit the tail after 4 GiB, but never restarts the whole file; two reconnects without a higher persisted byte count return chunk_fallback_required instead of looping. Existing local files are overwritten. Reuse the target resolved for the current task."
+        description = "Download one remote regular file, including >4 GiB files, through the per-device reusable file-transfer session and return byte count, verified local SHA-256, resume offset, and connection reuse details. Emits live MCP progress notifications when a progressToken is supplied, reconnects up to 32 times on confirmed mid-transfer disconnects, and automatically completes >4 GiB tails via verified chunks if RustDesk's 32-bit resume offset stalls. Set `overwrite: false` to prevent overwriting an existing local file.",
+        annotations(
+            title = "Download File from Remote Device",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn download_file(
         &self,
         Parameters(params): Parameters<DownloadFileParams>,
+        peer: Peer<RoleServer>,
+        meta: RequestMetaObject,
+        cancel: CancellationToken,
     ) -> CallToolResult {
         if let Err(error) = validate_device_id(&params.device_id) {
             return tool_error("validate_device", error);
@@ -712,30 +360,38 @@ impl RustDeskMcp {
             return tool_error("validate_local_path", "local_path cannot be empty");
         }
 
+        let local_path = PathBuf::from(&params.local_path);
+        let progress_cb = make_progress_callback(peer, meta.get_progress_token(), "downloading");
         let mut value = match self
-            .call_file_session(
+            .files
+            .transfer_with_resume(
                 &params.device_id,
-                json!({
-                    "operation": "pull",
-                    "local_path": params.local_path.clone(),
-                    "remote_path": params.remote_path.clone()
-                }),
+                TransferJobSpec {
+                    is_upload: false,
+                    local_path: local_path.clone(),
+                    remote_path: params.remote_path.clone(),
+                    overwrite: params.overwrite.unwrap_or(true),
+                    cancel,
+                    progress_cb,
+                },
+                Some(&self.terminals),
             )
             .await
         {
-            Ok(value) => value,
+            Ok(val) => val,
             Err(error) => return session_error("file_session", error),
         };
+
         if value.get("ok").and_then(Value::as_bool) != Some(true) {
             return CallToolResult::structured_error(value);
         }
 
-        let (bytes, sha256) = match file_fingerprint(Path::new(&params.local_path)) {
-            Ok(value) => value,
+        let (snapshot, sha256) = match file_fingerprint_async(Path::new(&params.local_path).to_path_buf()).await {
+            Ok(res) => res,
             Err(error) => return tool_error("verify_local_file", error),
         };
         if let Some(object) = value.as_object_mut() {
-            object.insert("bytes".to_owned(), Value::from(bytes));
+            object.insert("bytes".to_owned(), Value::from(snapshot.size));
             object.insert("sha256".to_owned(), Value::String(sha256));
             object.insert(
                 "stage".to_owned(),
@@ -744,55 +400,194 @@ impl RustDeskMcp {
         }
         CallToolResult::structured(value)
     }
+
+    #[tool(
+        name = "rustdesk_open_tunnel",
+        description = "Open a local TCP port-forward listener backed by RustDesk's native `PORT_FORWARD` channel (`127.0.0.1:<local_port>` -> `<remote_host>:<remote_port>` on the target device). Performs an immediate preflight authentication check and returns `tunnel_id` and the bound `local_port` (pass `local_port: 0` or omit to allocate a free ephemeral port).",
+        annotations(
+            title = "Open Local TCP Port Forward Tunnel",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn open_tunnel(&self, Parameters(params): Parameters<OpenTunnelParams>) -> CallToolResult {
+        if let Err(error) = validate_device_id(&params.device_id) {
+            return tool_error("validate_device", error);
+        }
+        let bind_host = params
+            .bind_host
+            .as_deref()
+            .unwrap_or("127.0.0.1")
+            .trim();
+        let remote_host = params
+            .remote_host
+            .unwrap_or_else(|| "127.0.0.1".to_owned());
+        let local_port = params.local_port.unwrap_or(0);
+        let idle_timeout_seconds = params
+            .idle_timeout_seconds
+            .unwrap_or(DEFAULT_TUNNEL_IDLE_TIMEOUT_SECONDS);
+        if !(10..=MAX_TUNNEL_IDLE_TIMEOUT_SECONDS).contains(&idle_timeout_seconds) {
+            return tool_error(
+                "validate_timeout",
+                format!(
+                    "idle_timeout_seconds must be between 10 and {MAX_TUNNEL_IDLE_TIMEOUT_SECONDS}"
+                ),
+            );
+        }
+
+        match self
+            .tunnels
+            .open_tunnel(
+                &params.device_id,
+                bind_host,
+                local_port,
+                remote_host,
+                params.remote_port,
+                idle_timeout_seconds,
+            )
+            .await
+        {
+            Ok(snapshot) => CallToolResult::structured(json!({
+                "ok": true,
+                "stage": "tunnel_opened",
+                "tunnel": snapshot
+            })),
+            Err(error) => session_error("port_forward", error),
+        }
+    }
+
+    #[tool(
+        name = "rustdesk_list_tunnels",
+        description = "List active local RustDesk TCP port-forward tunnels managed by this MCP server, including bound local port, remote target, active/total connection counts, and transferred byte counters.",
+        annotations(
+            title = "List Active TCP Port Forward Tunnels",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_tunnels(
+        &self,
+        Parameters(params): Parameters<ListTunnelsParams>,
+    ) -> CallToolResult {
+        if let Some(dev) = params.device_id.as_deref() {
+            if let Err(error) = validate_device_id(dev) {
+                return tool_error("validate_device", error);
+            }
+        }
+        let tunnels = self
+            .tunnels
+            .list_tunnels(params.device_id.as_deref())
+            .await;
+        CallToolResult::structured(json!({
+            "ok": true,
+            "count": tunnels.len(),
+            "tunnels": tunnels
+        }))
+    }
+
+    #[tool(
+        name = "rustdesk_close_tunnel",
+        description = "Close one active RustDesk TCP port-forward tunnel by `tunnel_id`, or set `all: true` (optionally scoped by `device_id`) to close multiple tunnels and release their local ports immediately.",
+        annotations(
+            title = "Close TCP Port Forward Tunnel",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn close_tunnel(
+        &self,
+        Parameters(params): Parameters<CloseTunnelParams>,
+    ) -> CallToolResult {
+        if params.all == Some(true) {
+            if let Some(dev) = params.device_id.as_deref() {
+                if let Err(error) = validate_device_id(dev) {
+                    return tool_error("validate_device", error);
+                }
+            }
+            let closed = self
+                .tunnels
+                .close_matching(params.device_id.as_deref())
+                .await;
+            return CallToolResult::structured(json!({
+                "ok": true,
+                "stage": "tunnels_closed",
+                "closed_count": closed.len(),
+                "closed": closed
+            }));
+        }
+
+        let Some(tunnel_id) = params.tunnel_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return tool_error(
+                "validate_tunnel",
+                "provide `tunnel_id` or set `all: true`",
+            );
+        };
+        match self.tunnels.close_tunnel(tunnel_id).await {
+            Some(snapshot) => CallToolResult::structured(json!({
+                "ok": true,
+                "stage": "tunnel_closed",
+                "closed": snapshot
+            })),
+            None => CallToolResult::structured(json!({
+                "ok": true,
+                "stage": "already_closed",
+                "tunnel_id": tunnel_id
+            })),
+        }
+    }
 }
 
 #[tool_handler(
     name = "rustdesk",
-    version = "0.5.8",
-    instructions = "Call rustdesk_list_devices once when a task first resolves a RustDesk target, then reuse that exact device_id and its authenticated sessions for subsequent operations on the same target without relisting. Refresh only when the target changes, the user requests it, matching is ambiguous, a new unrelated task starts, or device/session validation fails. Device listing reads live local peer files and does not connect. Commands reuse one terminal session per device; uploads and downloads reuse a separate file-transfer session. Calls for the same device_id and channel must be made sequentially because they share one session; do not issue concurrent commands or transfers for the same device. File transfers have no server-side total-duration limit: before first data progress they fail after 45 seconds without protocol progress, and after progress starts they fail after 300 seconds of idle time; configure the MCP client timeout high enough for the file size. A dead or idle session reconnects on the next call. Repeated session startup failures for the same device and channel are suppressed for 10 seconds to avoid retry storms. A confirmed file-transfer disconnect may reconnect only after measurable transferred data, up to 32 times. RustDesk's 32-bit offset can retransmit the tail after 4 GiB but must not restart the whole file; after two reconnects without a higher persisted byte count, return chunk_fallback_required so the client can use terminal plus file channels for verified chunks. Never replay a terminal command, guess a menu index, request or log credentials, silently retry non-connection errors or zero-progress transfers, or fall back to SSH."
+    version = "0.6.0",
+    instructions = "Call rustdesk_list_devices once when a task first resolves a RustDesk target, then reuse that exact device_id and its in-process authenticated sessions for subsequent operations on the same target without relisting. Refresh only when the target changes, the user requests it, matching is ambiguous, a new unrelated task starts, or device/session validation fails. Device listing reads live local peer TOML files natively and does not connect. Use rustdesk_list_path to inspect remote directories or file metadata over the file channel without opening a terminal. Commands reuse one resident terminal worker per device; uploads, downloads, and path queries reuse a separate file-transfer session; TCP tunnels use rustdesk_open_tunnel/list_tunnels/close_tunnel and should be closed when finished. Idle terminal/file sessions retire after 300 seconds; repeated startup failures cool down for 10 seconds. Timed-out or cancelled commands close only the active terminal_id while preserving the underlying session and are never replayed. File transfers emit live MCP progress notifications, reconnect up to 32 times after confirmed disconnects with data progress, and automatically complete >4 GiB tails via verified chunks if the 32-bit resume offset stalls. Never replay an interrupted terminal command, request or log credentials, or silently switch to SSH."
 )]
 impl ServerHandler for RustDeskMcp {}
 
-pub async fn serve(wrapper: PathBuf) -> anyhow::Result<()> {
-    if !wrapper.is_file() {
-        anyhow::bail!("RustShell wrapper is not a file: {}", wrapper.display());
-    }
-    let service = RustDeskMcp::new(wrapper)
+pub async fn serve(
+    wrapper: Option<PathBuf>,
+    rustdesk_dir: Option<PathBuf>,
+    password_file: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let provider = McpConfigProvider::new(wrapper, rustdesk_dir, password_file)?;
+    let service = RustDeskMcp::new(provider)
         .serve(rmcp::transport::stdio())
         .await?;
     service.waiting().await?;
     Ok(())
 }
 
-fn validate_device_id(device_id: &str) -> Result<(), String> {
-    if device_id.is_empty() || !device_id.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("device_id must contain ASCII digits only".to_owned());
-    }
-    Ok(())
-}
-
-fn file_fingerprint(path: &Path) -> Result<(u64, String), String> {
-    let metadata = path
-        .metadata()
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("not a regular file: {}", path.display()));
-    }
-
-    let mut file =
-        File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("cannot hash {}: {error}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok((metadata.len(), format!("{:x}", hasher.finalize())))
+fn make_progress_callback(
+    peer: Peer<RoleServer>,
+    token: Option<ProgressToken>,
+    verb: &'static str,
+) -> Option<ProgressCallback> {
+    let token = token?;
+    Some(Arc::new(move |done: u64, total: Option<u64>| {
+        let peer = peer.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            let mut param = ProgressNotificationParam::new(token, done as f64);
+            if let Some(t) = total {
+                param = param.with_total(t as f64);
+                let pct = if t > 0 {
+                    (done as f64 / t as f64) * 100.0
+                } else {
+                    100.0
+                };
+                param = param.with_message(format!("{verb}: {done}/{t} bytes ({pct:.1}%)"));
+            } else {
+                param = param.with_message(format!("{verb}: {done} bytes"));
+            }
+            let _ = peer.notify_progress(param).await;
+        });
+    }))
 }
 
 fn tool_error(stage: &str, message: impl Into<String>) -> CallToolResult {
@@ -813,7 +608,7 @@ fn session_error(stage: &str, message: impl Into<String>) -> CallToolResult {
     }))
 }
 
-fn truncate_text(mut value: String) -> String {
+pub fn truncate_text(mut value: String) -> String {
     if value.len() <= MAX_ERROR_BYTES {
         return value;
     }
@@ -840,17 +635,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_id_requires_digits() {
-        assert!(validate_device_id("134222114").is_ok());
-        assert!(validate_device_id("").is_err());
-        assert!(validate_device_id("134-222").is_err());
-    }
-
-    #[test]
     fn truncates_large_errors() {
         let value = truncate_text("x".repeat(MAX_ERROR_BYTES + 10));
         assert!(value.ends_with("...<truncated>"));
-        assert!(value.len() < MAX_ERROR_BYTES + 32);
+        assert!(value.len() <= MAX_ERROR_BYTES);
     }
 
     #[test]
@@ -862,60 +650,45 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_policy_uses_the_explicit_response_flag() {
-        assert!(response_requires_reconnect(&json!({
-            "stage": "command_timeout",
-            "reconnect_on_next_call": true
-        })));
-        assert!(!response_requires_reconnect(&json!({
-            "stage": "command_completed",
-            "reconnect_on_next_call": false
-        })));
-        assert!(response_requires_reconnect(&json!({
-            "stage": "session_disconnected"
-        })));
-    }
+    fn generated_tools_include_expected_names_and_annotations() {
+        let tools = RustDeskMcp::tool_router().list_all();
+        assert_eq!(tools.len(), 8);
 
-    #[test]
-    fn resumes_only_confirmed_disconnect_with_partial_data() {
-        assert!(file_response_can_resume(&json!({
-            "stage": "session_disconnected",
-            "resume_supported": true,
-            "partial_preserved": true,
-            "progress_bytes": 42
-        })));
-        assert!(!file_response_can_resume(&json!({
-            "stage": "transfer_failed",
-            "resume_supported": true,
-            "partial_preserved": true
-        })));
-        assert!(!file_response_can_resume(&json!({
-            "stage": "session_disconnected",
-            "resume_supported": true,
-            "partial_preserved": false
-        })));
-    }
+        let by_name = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
 
-    #[test]
-    fn attempt_bytes_prove_progress_beyond_u32_resume_offset() {
-        let previous_size = u64::from(u32::MAX) + 1024;
-        let response = json!({
-            "progress_bytes": previous_size,
-            "attempt_bytes": 512
-        });
+        let list_dev = by_name("rustdesk_list_devices");
+        assert_eq!(
+            list_dev.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true)
+        );
 
-        assert!(file_response_made_progress(&response, previous_size));
-        assert!(!file_response_made_progress(
-            &json!({"progress_bytes": previous_size, "attempt_bytes": 0}),
-            previous_size
-        ));
-        assert!(file_response_only_replayed_u32_tail(
-            &response,
-            previous_size
-        ));
-        assert!(!file_response_only_replayed_u32_tail(
-            &json!({"progress_bytes": previous_size + 1, "attempt_bytes": 512}),
-            previous_size
-        ));
+        let list_path = by_name("rustdesk_list_path");
+        assert_eq!(
+            list_path
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint),
+            Some(true)
+        );
+
+        let list_tun = by_name("rustdesk_list_tunnels");
+        assert_eq!(
+            list_tun.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true)
+        );
+
+        let run_cmd = by_name("rustdesk_run_command");
+        assert_eq!(
+            run_cmd
+                .annotations
+                .as_ref()
+                .and_then(|a| a.destructive_hint),
+            Some(true)
+        );
     }
 }
